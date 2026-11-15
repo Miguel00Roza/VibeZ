@@ -13,7 +13,7 @@
 param(
     [ValidateSet('Client', 'Server', 'All')]
     [string]$Product = 'Client',
-    [string]$AppVersion = '0.1.0',
+    [string]$AppVersion = '0.2.0',
     [string]$BuildDir = 'out/build/vibez-windows-debug',
     [string]$Iscc,
     [switch]$SkipBuild,
@@ -58,8 +58,14 @@ function Get-Iscc {
 function Invoke-BuildTarget {
     param([string]$Target, [string]$RunningProcess)
     if ($SkipBuild) { return }
-    $running = Get-Process -Name $RunningProcess -ErrorAction SilentlyContinue
-    if ($running) {
+    # Only a process running from the build tree locks the output. The installed
+    # copy (%LOCALAPPDATA%\Programs\...) can stay open while compiling.
+    $running = @(Get-Process -Name $RunningProcess -ErrorAction SilentlyContinue | Where-Object {
+        $path = $null
+        try { $path = $_.Path } catch { $path = $null }
+        $path -and $path.StartsWith($BuildDir, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($running.Count -gt 0) {
         Fail "Feche o $RunningProcess em execucao (PID $(($running | Select-Object -ExpandProperty Id) -join ', ')) antes de compilar."
     }
     Write-Section "Compilando $Target (Release)"

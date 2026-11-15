@@ -25,6 +25,13 @@ public:
     void stop();
     [[nodiscard]] bool isRunning() const;
 
+    // Devices used by the next start() and by applyAudioDevices(). An empty id
+    // means "whatever Windows considers the default".
+    void setAudioDevices(const QString& captureId, const QString& playbackId);
+    bool applyAudioDevices(const QString& captureId, const QString& playbackId, QString& error);
+    void setMicrophoneGain(float gain);
+    void setMasterVolume(float volume);
+
     bool createChannel(const QString& name);
     bool joinChannel(quint32 channelId);
     bool leaveChannel();
@@ -40,12 +47,22 @@ public:
     void setUserMuted(quint32 userId, bool muted);
     void setUserScreenVolume(quint32 userId, float volume);
     bool restartAudio(QString& error);
+    // Push-to-talk mute: only the local engine changes; the server keeps the
+    // state published by setMuted().
+    void setLocalMuted(bool muted);
+    // Deafen silences remote audio locally; the value is kept so it survives a
+    // session restart.
+    void setDeafened(bool deafened);
+    [[nodiscard]] bool deafened() const;
 
     [[nodiscard]] vibez::client::ConnectionState state() const;
     [[nodiscard]] quint32 sessionId() const;
     [[nodiscard]] const std::vector<vibez::client::ChannelInfo>& channels() const;
     [[nodiscard]] const std::vector<vibez::client::UserInfo>& users() const;
     [[nodiscard]] bool audioRunning() const;
+    [[nodiscard]] bool microphoneRunning() const;
+    [[nodiscard]] bool playbackRunning() const;
+    [[nodiscard]] QString microphoneError() const;
     [[nodiscard]] QString audioError() const;
     [[nodiscard]] float localLevel() const;
     [[nodiscard]] float userLevel(quint32 userId) const;
@@ -74,5 +91,10 @@ private:
     std::vector<vibez::client::ChannelInfo> channels_;
     std::vector<vibez::client::UserInfo> users_;
     double videoBitrateBps_{vibez::client::kVideoTargetBitrateBps};
+    QString captureDeviceId_;
+    QString playbackDeviceId_;
+    float microphoneGain_{1.0F};
+    float masterVolume_{1.0F};
+    bool deafened_{};
     bool running_{};
 };

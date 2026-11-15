@@ -265,13 +265,48 @@ bool ClientSession::RestartAudio(std::string& error) {
         return false;
     }
     impl_->voice.SetMicrophoneMuted(impl_->config.audio.microphoneMuted);
-    SetAudioError(impl_->audioErrorMutex, impl_->audioError, {});
+    SetAudioError(impl_->audioErrorMutex, impl_->audioError, error);
     impl_->audioRunning.store(true);
     return true;
 }
 
+bool ClientSession::SetAudioDevices(const std::wstring& captureDeviceId, const std::wstring& playbackDeviceId,
+                                    std::string& error) {
+    if (!impl_->config.enableAudio) {
+        error = "Audio disabled by configuration";
+        return false;
+    }
+    impl_->config.audio.captureDeviceId = captureDeviceId;
+    impl_->config.audio.playbackDeviceId = playbackDeviceId;
+    // Keep the streams alive while switching: the old ones are closed inside
+    // Restart only after the new configuration is in place.
+    if (!impl_->voice.SetDevices(captureDeviceId, playbackDeviceId, error)) {
+        SetAudioError(impl_->audioErrorMutex, impl_->audioError, error);
+        impl_->audioRunning.store(false);
+        return false;
+    }
+    SetAudioError(impl_->audioErrorMutex, impl_->audioError, error);
+    impl_->audioRunning.store(true);
+    return true;
+}
+
+void ClientSession::SetMicrophoneGain(const float gain) { impl_->voice.SetMicrophoneGain(gain); }
+void ClientSession::SetMasterVolume(const float volume) {
+    impl_->config.audio.masterVolume = volume;
+    impl_->voice.SetMasterVolume(volume);
+}
+
+void ClientSession::SetLocalMicrophoneMuted(const bool muted) { impl_->voice.SetMicrophoneMuted(muted); }
+
+void ClientSession::SetDeafened(const bool deafened) { impl_->voice.SetDeafened(deafened); }
+
+bool ClientSession::IsDeafened() const noexcept { return impl_->voice.IsDeafened(); }
+
 bool ClientSession::IsRunning() const noexcept { return impl_->network.IsRunning(); }
 bool ClientSession::AudioRunning() const noexcept { return impl_->audioRunning.load(); }
+bool ClientSession::MicrophoneRunning() const noexcept { return impl_->voice.MicrophoneRunning(); }
+bool ClientSession::PlaybackRunning() const noexcept { return impl_->voice.PlaybackRunning(); }
+std::string ClientSession::MicrophoneError() const { return impl_->voice.MicrophoneError(); }
 std::string ClientSession::AudioError() const {
     const auto last = impl_->voice.LastError();
     if (!last.empty()) return last;

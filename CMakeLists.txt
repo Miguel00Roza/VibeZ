@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(VibeZ VERSION 0.1.0 LANGUAGES CXX)
+project(VibeZ VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,6 +57,21 @@ add_library(vibez_ui
     client/ui/SessionController.hpp
     client/ui/MainWindow.cpp
     client/ui/MainWindow.hpp
+    client/ui/MemberList.cpp
+    client/ui/MemberList.hpp
+    client/ui/Theme.cpp
+    client/ui/Theme.hpp
+    client/ui/Icons.cpp
+    client/ui/Icons.hpp
+    client/ui/TrayController.cpp
+    client/ui/TrayController.hpp
+    client/ui/PresenceDiff.hpp
+    client/ui/ScreenStage.cpp
+    client/ui/ScreenStage.hpp
+    client/ui/SettingsStore.cpp
+    client/ui/SettingsStore.hpp
+    client/ui/SettingsDialog.cpp
+    client/ui/SettingsDialog.hpp
 )
 target_include_directories(vibez_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(vibez_ui PUBLIC vibez_client_core Qt6::Widgets)
@@ -187,6 +202,79 @@ if(BUILD_TESTING)
     target_compile_options(vibez_server_config_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
     add_test(NAME vibez_server_config_tests COMMAND vibez_server_config_tests)
 
+    add_executable(vibez_settings_tests tests/SettingsTests.cpp client/ui/SettingsStore.cpp client/ui/SettingsStore.hpp)
+    target_include_directories(vibez_settings_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_settings_tests PRIVATE Qt6::Core)
+    target_compile_options(vibez_settings_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_settings_tests COMMAND vibez_settings_tests)
+
+    # Builds the real dialog (offscreen) so the widget wiring, the device
+    # fallbacks and accept()/reject() are exercised without a user.
+    add_executable(vibez_settings_dialog_tests
+        tests/SettingsDialogTests.cpp
+        client/ui/SettingsDialog.cpp
+        client/ui/SettingsDialog.hpp
+        client/ui/SettingsStore.cpp
+        client/ui/SettingsStore.hpp
+    )
+    target_include_directories(vibez_settings_dialog_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_settings_dialog_tests PRIVATE vibez_audio Qt6::Widgets)
+    target_compile_options(vibez_settings_dialog_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_settings_dialog_tests COMMAND vibez_settings_dialog_tests)
+
+    # The Discord-style participant list: rows, selection and level updates.
+    add_executable(vibez_member_list_tests
+        tests/MemberListTests.cpp
+        client/ui/MemberList.cpp
+        client/ui/MemberList.hpp
+        client/ui/Icons.cpp
+        client/ui/Icons.hpp
+        client/ui/Theme.cpp
+        client/ui/Theme.hpp
+    )
+    target_include_directories(vibez_member_list_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_member_list_tests PRIVATE Qt6::Widgets)
+    target_compile_options(vibez_member_list_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_member_list_tests COMMAND vibez_member_list_tests)
+
+    # Runtime-drawn icons: the tray badge, its muted variant and the glyph sizes.
+    add_executable(vibez_icons_tests
+        tests/IconsTests.cpp
+        client/ui/Icons.cpp
+        client/ui/Icons.hpp
+        client/ui/Theme.cpp
+        client/ui/Theme.hpp
+    )
+    target_include_directories(vibez_icons_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_icons_tests PRIVATE Qt6::Widgets)
+    target_compile_options(vibez_icons_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_icons_tests COMMAND vibez_icons_tests)
+
+    # Presence diff: the rule that turns snapshots into "joined/left/sharing"
+    # notifications without repeating them on every update.
+    add_executable(vibez_presence_tests
+        tests/PresenceDiffTests.cpp
+        client/ui/PresenceDiff.hpp
+    )
+    target_include_directories(vibez_presence_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_presence_tests PRIVATE Qt6::Core)
+    target_compile_options(vibez_presence_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_presence_tests COMMAND vibez_presence_tests)
+
+    # Stage presentation: frame lifecycle, paint modes, zoom clamping and the
+    # full screen/PiP windows, all offscreen.
+    add_executable(vibez_screen_stage_tests
+        tests/ScreenStageTests.cpp
+        client/ui/ScreenStage.cpp
+        client/ui/ScreenStage.hpp
+        client/ui/Theme.cpp
+        client/ui/Theme.hpp
+    )
+    target_include_directories(vibez_screen_stage_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_screen_stage_tests PRIVATE Qt6::Widgets)
+    target_compile_options(vibez_screen_stage_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_screen_stage_tests COMMAND vibez_screen_stage_tests)
+
     add_executable(vibez_network_tests tests/NetworkTests.cpp)
     target_link_libraries(vibez_network_tests PRIVATE vibez_net vibez_server_lib)
     target_compile_options(vibez_network_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
@@ -205,7 +293,7 @@ if(BUILD_TESTING)
     copy_opus_runtime(vibez_web_tests)
     add_test(NAME vibez_web_tests COMMAND vibez_web_tests)
 
-    set_tests_properties(vibez_protocol_tests vibez_audio_tests vibez_server_integration_tests vibez_server_config_tests vibez_network_tests vibez_voice_network_tests vibez_web_tests PROPERTIES TIMEOUT 60)
+    set_tests_properties(vibez_protocol_tests vibez_audio_tests vibez_server_integration_tests vibez_server_config_tests vibez_settings_tests vibez_settings_dialog_tests vibez_network_tests vibez_voice_network_tests vibez_web_tests PROPERTIES TIMEOUT 60)
 endif()
 
 install(TARGETS VibeZClient VibeZConsole VibeZServer RUNTIME DESTINATION .)

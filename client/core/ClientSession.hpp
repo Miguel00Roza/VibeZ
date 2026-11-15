@@ -51,9 +51,24 @@ public:
     void Stop();
     // Recreates the WASAPI streams without dropping the network session.
     bool RestartAudio(std::string& error);
+    // Switches microphone/output devices on a live session.
+    bool SetAudioDevices(const std::wstring& captureDeviceId, const std::wstring& playbackDeviceId,
+                         std::string& error);
+    void SetMicrophoneGain(float gain);
+    void SetMasterVolume(float volume);
 
     [[nodiscard]] bool IsRunning() const noexcept;
     [[nodiscard]] bool AudioRunning() const noexcept;
+    // Push-to-talk mutes only the local engine: the server keeps the state set
+    // by SetMicrophoneMuted() and does not see a burst of control messages.
+    void SetLocalMicrophoneMuted(bool muted);
+    // Deafen is local-only, like push-to-talk: it mutes playback in the engine
+    // and is never sent to the server.
+    void SetDeafened(bool deafened);
+    [[nodiscard]] bool IsDeafened() const noexcept;
+    [[nodiscard]] bool MicrophoneRunning() const noexcept;
+    [[nodiscard]] bool PlaybackRunning() const noexcept;
+    [[nodiscard]] std::string MicrophoneError() const;
     [[nodiscard]] std::string AudioError() const;
     [[nodiscard]] ConnectionState State() const noexcept;
     [[nodiscard]] std::uint32_t SessionId() const noexcept;

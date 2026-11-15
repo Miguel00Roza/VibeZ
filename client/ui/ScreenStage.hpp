@@ -1,0 +1,85 @@
+#pragma once
+
+#include <QImage>
+#include <QPoint>
+#include <QString>
+#include <QWidget>
+
+class QLabel;
+
+namespace vibez::ui {
+
+// Displays one incoming screen frame. Unlike the old QLabel, it keeps the frame
+// at native resolution and scales it while painting, so resizing the window or
+// going full screen never degrades the picture, and fit/fill/1:1 plus zoom are
+// just paint modes.
+class ScreenStage : public QWidget {
+    Q_OBJECT
+
+public:
+    enum class Mode { Fit, Fill, Actual };
+
+    explicit ScreenStage(QWidget* parent = nullptr);
+
+    void setFrame(const QImage& frame);
+    void clearFrame(const QString& placeholder);
+    void setPlaceholder(const QString& text);
+    [[nodiscard]] bool hasFrame() const;
+    [[nodiscard]] const QImage& frame() const;
+    [[nodiscard]] Mode mode() const;
+    void setMode(Mode mode);
+    [[nodiscard]] qreal zoom() const;
+    void setZoom(qreal zoom);
+    void resetZoom();
+
+signals:
+    void doubleClicked();
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+
+private:
+    QImage image_;
+    QString placeholder_;
+    Mode mode_{Mode::Fit};
+    qreal zoom_{1.0};
+};
+
+// Borderless window that mirrors the main stage either full screen or as a
+// small always-on-top picture-in-picture. It owns its own ScreenStage so the
+// paint mode (fit/fill/1:1, zoom) is independent from the embedded stage.
+class StageWindow : public QWidget {
+    Q_OBJECT
+
+public:
+    enum class Role { FullScreen, Pip };
+
+    explicit StageWindow(Role role, QWidget* parent = nullptr);
+
+    [[nodiscard]] ScreenStage* stage() const;
+    void present();
+
+signals:
+    void dismissed();
+
+protected:
+    void keyPressEvent(QKeyEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+
+private:
+    void dismiss();
+
+    Role role_{};
+    ScreenStage* stage_{};
+    QLabel* hint_{};
+    QPoint dragOffset_;
+    bool dragging_{};
+};
+
+} // namespace vibez::ui

@@ -42,11 +42,32 @@ public:
     // Recreates the WASAPI streams after a device problem without dropping the
     // network session.
     bool Restart(std::string& error);
+    // Switches devices and recreates the streams, keeping mute, gain, volumes
+    // and the system audio state. Playback and capture fail independently: the
+    // engine keeps running as long as one of them works.
+    bool SetDevices(const std::wstring& captureDeviceId, const std::wstring& playbackDeviceId, std::string& error);
     void Stop();
     [[nodiscard]] bool IsRunning() const noexcept;
 
     void SetMicrophoneMuted(bool muted);
     [[nodiscard]] bool IsMicrophoneMuted() const noexcept;
+    // Deafen silences every remote stream (voice and shared computer sound)
+    // locally without touching the network state. The mixer keeps consuming the
+    // jitter buffers, so undeafening resumes at the live position instead of
+    // replaying stale audio.
+    void SetDeafened(bool deafened);
+    [[nodiscard]] bool IsDeafened() const noexcept;
+    // Software gain applied to the microphone before Opus. 1.0 is unity.
+    void SetMicrophoneGain(float gain);
+    [[nodiscard]] float MicrophoneGain() const noexcept;
+    // Master playback volume for every remote participant (0..1).
+    void SetMasterVolume(float volume);
+    // False when the capture device could not be opened. The rest of the engine
+    // (playback and the outgoing system audio) keeps working in that case.
+    [[nodiscard]] bool MicrophoneRunning() const noexcept;
+    [[nodiscard]] bool PlaybackRunning() const noexcept;
+    [[nodiscard]] std::string MicrophoneError() const;
+    [[nodiscard]] std::string PlaybackError() const;
     bool SetSystemAudioEnabled(bool enabled, std::string& error);
     [[nodiscard]] bool IsSystemAudioEnabled() const noexcept;
     void SetUserVolume(std::uint32_t userId, float volume);

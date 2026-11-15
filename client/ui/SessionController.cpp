@@ -20,6 +20,8 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
     config.network.token.clear();
     config.network.autoReconnect = true;
     config.enableAudio = true;
+    config.audio.captureDeviceId = captureDeviceId_.toStdWString();
+    config.audio.playbackDeviceId = playbackDeviceId_.toStdWString();
 
     auto session = std::make_unique<vibez::client::ClientSession>();
     std::string startError;
@@ -28,7 +30,10 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
         return false;
     }
 
+    session->SetMicrophoneGain(microphoneGain_);
+    session->SetMasterVolume(masterVolume_);
     session->SetVideoBitrate(videoBitrateBps_);
+    session->SetDeafened(deafened_);
     session->SetVideoFrameCallback([this](const vibez::client::VideoFrame& frame) {
         emit videoFrameReceived(frame.sessionId,
                                 QByteArray(reinterpret_cast<const char*>(frame.jpeg.data()),
@@ -145,10 +150,55 @@ vibez::client::ConnectionState SessionController::state() const {
     return session_ ? session_->State() : vibez::client::ConnectionState::Disconnected;
 }
 
+void SessionController::setAudioDevices(const QString& captureId, const QString& playbackId) {
+    captureDeviceId_ = captureId;
+    playbackDeviceId_ = playbackId;
+}
+
+bool SessionController::applyAudioDevices(const QString& captureId, const QString& playbackId, QString& error) {
+    captureDeviceId_ = captureId;
+    playbackDeviceId_ = playbackId;
+    if (!session_) {
+        error.clear();
+        return true; // Applied to the next connection.
+    }
+    std::string nativeError;
+    const bool result = session_->SetAudioDevices(captureId.toStdWString(), playbackId.toStdWString(), nativeError);
+    error = QString::fromStdString(nativeError);
+    emit audioStateChanged();
+    return result;
+}
+
+void SessionController::setMicrophoneGain(const float gain) {
+    microphoneGain_ = gain;
+    if (session_) session_->SetMicrophoneGain(gain);
+}
+
+void SessionController::setMasterVolume(const float volume) {
+    masterVolume_ = volume;
+    if (session_) session_->SetMasterVolume(volume);
+}
+
+void SessionController::setLocalMuted(const bool muted) {
+    if (session_) session_->SetLocalMicrophoneMuted(muted);
+}
+
+void SessionController::setDeafened(const bool deafened) {
+    deafened_ = deafened;
+    if (session_) session_->SetDeafened(deafened);
+}
+
+bool SessionController::deafened() const { return deafened_; }
+
 quint32 SessionController::sessionId() const { return sessionId_; }
 const std::vector<vibez::client::ChannelInfo>& SessionController::channels() const { return channels_; }
 const std::vector<vibez::client::UserInfo>& SessionController::users() const { return users_; }
 bool SessionController::audioRunning() const { return session_ && session_->AudioRunning(); }
+bool SessionController::microphoneRunning() const { return session_ && session_->MicrophoneRunning(); }
+bool SessionController::playbackRunning() const { return session_ && session_->PlaybackRunning(); }
+QString SessionController::microphoneError() const {
+    return session_ ? QString::fromStdString(session_->MicrophoneError()) : QString();
+}
 QString SessionController::audioError() const {
     return session_ ? QString::fromStdString(session_->AudioError()) : QStringLiteral("Sessão não iniciada");
 }

@@ -1,11 +1,20 @@
 #pragma once
 
-#include <QHash>
+#include "client/ui/PresenceDiff.hpp"
+#include "client/ui/ScreenStage.hpp"
+#include "client/ui/SettingsStore.hpp"
+
 #include <QByteArray>
+#include <QHash>
 #include <QMainWindow>
 #include <QSet>
 #include <QString>
 
+namespace vibez::ui {
+class MemberList;
+class StageWindow;
+class TrayController;
+}
 class SessionController;
 class QLabel;
 class QLineEdit;
@@ -16,22 +25,8 @@ class QPushButton;
 class QSlider;
 class QSpinBox;
 class QStackedWidget;
-class QTableWidget;
-class QTableWidgetItem;
 class QTimer;
 class QScreen;
-
-// One row of the participant table. Widgets are owned by the table.
-struct UserRow {
-    QTableWidgetItem* name{};
-    QTableWidgetItem* id{};
-    QTableWidgetItem* channel{};
-    QTableWidgetItem* status{};
-    QProgressBar* level{};
-    QSlider* volume{};
-    QSlider* screenVolume{};
-    QPushButton* mute{};
-};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -48,11 +43,33 @@ public slots:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
 private:
     void buildUi();
     QWidget* buildConnectPage();
     QWidget* buildRoomPage();
+    QWidget* buildRail();
+    QWidget* buildSidebar();
+    QWidget* buildContent();
+    QWidget* buildUserPanel();
+    QWidget* buildVoicePanel();
+    QWidget* buildMemberPanel();
+
+    void openSettings();
+    void applySettings(const vibez::ui::AppSettings& previous);
+    void applyPushToTalkSettings();
+    bool registerPushToTalkHotkey(const QString& sequence);
+    void unregisterPushToTalkHotkey();
+    void setPushToTalkHeld(bool held);
+    void refreshMicButton();
+    void refreshDeafenButton();
+    void toggleDeafen(bool deafened);
+    void registerGlobalHotkeys();
+    void unregisterGlobalHotkeys();
+    void refreshShareButtons();
+    void refreshUserPanel();
+    [[nodiscard]] QString audioDeviceSummary() const;
 
     void disconnectFromServer();
     void onConnectionStateChanged();
@@ -62,6 +79,8 @@ private:
     void onJoinSelectedChannel();
     void onCreateChannel();
     void sendChat();
+    void appendChat(const QString& author, quint32 userId, const QString& text);
+    void setChatMode(bool log);
     void toggleMicrophone(bool active);
     void toggleSharing(bool sharing);
     void requestKeyframeFromSelection();
@@ -69,22 +88,49 @@ private:
     void captureScreenFrame();
     void onVideoFrameReceived(quint32 senderId, const QByteArray& jpeg);
 
-    void rebuildUserTable();
-    void updateUserRows();
+    // Stage presentation: fit/fill/1:1, zoom, full screen and PiP. The extra
+    // windows reuse the same frame, so they only appear when a screen is live.
+    // `remember` persists the choice; the automatic reset when a stream ends
+    // must not overwrite the user's preference.
+    void setStageMode(vibez::ui::ScreenStage::Mode mode, bool remember = true);
+    void toggleStageFullScreen();
+    void toggleStagePip();
+    void closeStageWindows();
+    void pushStageFrame();
+    void refreshStageButtons();
+
+    void refreshMemberList();
     void updateLevels();
     void updateAudioLabel();
     void updateStatusBar();
+
+    // Per-user audio preferences survive restarts, keyed by nickname (session
+    // ids change on every connection). applySavedUserAudio() runs once per new
+    // participant; rememberUserAudio() snaps the in-memory settings, and the
+    // regular Save() points write them to disk.
+    void applySavedUserAudio();
+    void rememberUserAudio(quint32 id);
     void showConnectPage();
     void showRoomPage();
     void clearRoom();
     void appendLog(const QString& message);
     [[nodiscard]] QString channelName(quint32 channelId) const;
 
+    // Tray lifecycle. setupTray() is a no-op when the shell has no notification
+    // area, and in that case closing the window keeps quitting the client.
+    void setupTray();
+    void syncTray();
+    void restoreFromTray();
+    void quitApplication();
+    void notifyIfAway(const QString& title, const QString& body);
+    [[nodiscard]] bool windowInForeground() const;
+
     SessionController* controller_{};
     QStackedWidget* pages_{};
     QWidget* connectPage_{};
     QWidget* roomPage_{};
 
+    // Connect page
     QLineEdit* hostEdit_{};
     QSpinBox* portSpin_{};
     QLineEdit* nicknameEdit_{};
@@ -92,33 +138,73 @@ private:
     QLabel* connectStatus_{};
     QLabel* connectAudio_{};
 
-    QLabel* currentChannel_{};
+    // Shell
+    QPushButton* railServerButton_{};
+    QPushButton* railAddButton_{};
+    QLabel* railBadge_{};
+    QLabel* serverName_{};
+    QPushButton* serverMenuButton_{};
+    QLabel* statusPill_{};
+    QLabel* headerChannel_{};
+
+    // Sidebar
     QListWidget* channelList_{};
     QLineEdit* newChannelEdit_{};
-    QPushButton* joinButton_{};
-    QPushButton* leaveButton_{};
+    QWidget* newChannelRow_{};
+    QPushButton* newChannelButton_{};
+    QLabel* currentChannel_{};
+    QLabel* voiceStatus_{};
     QPushButton* micButton_{};
+    QPushButton* deafenButton_{};
     QPushButton* shareButton_{};
+    QPushButton* disconnectButton_{};
+    QLabel* userAvatar_{};
+    QLabel* userName_{};
+    QLabel* userTag_{};
+    QPushButton* settingsButton_{};
+    QProgressBar* localLevel_{};
+
+    // Content
+    QPushButton* chatTabButton_{};
+    QPushButton* logTabButton_{};
+    QStackedWidget* chatStack_{};
+    QPlainTextEdit* chatView_{};
+    QPlainTextEdit* logView_{};
+    QLineEdit* chatInput_{};
+    vibez::ui::ScreenStage* stageView_{};
+    QWidget* stageBar_{};
+    QLabel* stageInfo_{};
+    QSlider* stageVolume_{};
+    QLabel* stageVolumeLabel_{};
+    QPushButton* stageFitButton_{};
+    QPushButton* stageFillButton_{};
+    QPushButton* stageActualButton_{};
+    QPushButton* stagePipButton_{};
+    QPushButton* stageFullScreenButton_{};
+    vibez::ui::StageWindow* stageFullScreen_{};
+    vibez::ui::StageWindow* stagePip_{};
     QPushButton* keyframeButton_{};
     QPushButton* restartAudioButton_{};
-    QPushButton* disconnectButton_{};
-    QLabel* screenViewerTitle_{};
-    QLabel* screenViewer_{};
-    QProgressBar* localLevel_{};
-    QTableWidget* userTable_{};
-    QPlainTextEdit* logView_{};
-    QPlainTextEdit* chatView_{};
-    QLineEdit* chatInput_{};
     QLabel* audioLabel_{};
 
-    QHash<quint32, UserRow> userRows_;
+    // Members
+    vibez::ui::MemberList* memberList_{};
+    QLabel* memberCount_{};
+
     QHash<quint32, int> userVolumes_;
     QHash<quint32, int> userScreenVolumes_;
     QSet<quint32> userPlaybackMuted_;
+    // Participants whose saved preferences were already applied this session.
+    QSet<quint32> userAudioApplied_;
     QString lastAudioError_;
     quint32 autoJoinChannel_{};
+    quint32 viewingUserId_{};
     bool inRoom_{};
     bool muted_{};
+    bool deafened_{};
+    // True when deafen turned the microphone off, so undeafening only restores
+    // a microphone the user had not muted on purpose.
+    bool deafenMutedMic_{};
     bool sharing_{};
     int shareFps_{10};
     int shareJpegQuality_{55};
@@ -130,4 +216,19 @@ private:
     bool forceKeyframe_{};
     QScreen* sharedScreen_{};
     QTimer* shareTimer_{};
+
+    vibez::ui::AppSettings settings_;
+    int pushToTalkVirtualKey_{};
+    bool pushToTalkEnabled_{};
+    bool pushToTalkHeld_{};
+    QTimer* pushToTalkTimer_{};
+
+    // Tray and notification state. `knownUsers_` mirrors the last presence
+    // snapshot so joins, leaves and sharing changes can be announced once.
+    vibez::ui::TrayController* tray_{};
+    QHash<quint32, vibez::ui::PresenceUser> knownUsers_;
+    bool presencePrimed_{};
+    bool trayHintShown_{};
+    bool quitting_{};
+    bool reconnectNotified_{};
 };

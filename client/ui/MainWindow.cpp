@@ -1,8 +1,21 @@
 #include "client/ui/MainWindow.hpp"
 
+#include "client/ui/Icons.hpp"
+#include "client/ui/MemberList.hpp"
+#include "client/ui/PresenceDiff.hpp"
+#include "client/ui/ScreenStage.hpp"
 #include "client/ui/SessionController.hpp"
+#include "client/ui/SettingsDialog.hpp"
+#include "client/ui/Theme.hpp"
+#include "client/ui/TrayController.hpp"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
 #include <QBuffer>
 #include <QCheckBox>
@@ -11,40 +24,54 @@
 #include <QCloseEvent>
 #include <QDebug>
 #include <QFormLayout>
+#include <QFrame>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QGuiApplication>
 #include <QHBoxLayout>
-#include <QHeaderView>
 #include <QInputDialog>
 #include <QImage>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QProgressBar>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QPixmap>
 #include <QPushButton>
 #include <QScreen>
+#include <QShortcut>
 #include <QSignalBlocker>
+#include <QSizePolicy>
 #include <QSlider>
 #include <QSpinBox>
-#include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QStringList>
-#include <QStatusBar>
-#include <QTableWidget>
 #include <QTime>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+
+using vibez::ui::MemberList;
+using vibez::ui::MemberView;
 
 namespace {
 
 using vibez::client::ConnectionState;
+
+// Hotkey ids; any value works as long as it is unique for this thread while the
+// window exists.
+constexpr int kPushToTalkHotkeyId = 0x56425A31;
+constexpr int kToggleMuteHotkeyId = 0x56425A32;
+constexpr int kToggleDeafenHotkeyId = 0x56425A33;
 
 QString StateText(const ConnectionState state) {
     switch (state) {
@@ -66,16 +93,69 @@ const char* StateTextUtf8(const ConnectionState state) {
     return "desconhecido";
 }
 
-QLabel* MakeTitle(const QString& text) {
+QLabel* SectionLabel(const QString& text) {
     auto* label = new QLabel(text);
     label->setObjectName(QStringLiteral("sectionTitle"));
     return label;
 }
 
+QPushButton* IconButton(const std::string& tooltip, const vibez::ui::icons::Glyph glyph,
+                        const QColor& color = QColor(vibez::ui::theme::kMuted)) {
+    auto* button = new QPushButton;
+    button->setObjectName(QStringLiteral("iconButton"));
+    button->setIcon(vibez::ui::icons::icon(glyph, color, 18));
+    button->setIconSize(QSize(18, 18));
+    button->setFixedSize(32, 32);
+    button->setToolTip(QString::fromStdString(tooltip));
+    // Icon-only buttons need an accessible name for screen readers (and for
+    // UI automation): the tooltip is the only human-readable label they have.
+    button->setAccessibleName(button->toolTip());
+    button->setCursor(Qt::PointingHandCursor);
+    return button;
+}
+
+QFrame* VerticalSeparator() {
+    auto* line = new QFrame;
+    line->setObjectName(QStringLiteral("railSeparator"));
+    line->setFixedSize(1, 20);
+    return line;
+}
+
+// The stage mode is stored by name in VibeZ.ini so the file stays readable and
+// a hand-edited value cannot produce an invalid enum.
+vibez::ui::ScreenStage::Mode StageModeFromName(const QString& name) {
+    if (name == QLatin1String("fill")) return vibez::ui::ScreenStage::Mode::Fill;
+    if (name == QLatin1String("actual")) return vibez::ui::ScreenStage::Mode::Actual;
+    return vibez::ui::ScreenStage::Mode::Fit;
+}
+
+QString StageModeName(const vibez::ui::ScreenStage::Mode mode) {
+    switch (mode) {
+    case vibez::ui::ScreenStage::Mode::Fill: return QStringLiteral("fill");
+    case vibez::ui::ScreenStage::Mode::Actual: return QStringLiteral("actual");
+    case vibez::ui::ScreenStage::Mode::Fit: break;
+    }
+    return QStringLiteral("fit");
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new SessionController(this)) {
+    settings_ = vibez::ui::AppSettings::Load();
+    shareFps_ = settings_.video.fps;
+    shareJpegQuality_ = settings_.video.jpegQuality;
+    shareMaxWidth_ = settings_.video.maxWidth;
+    shareBitrateMbps_ = settings_.video.bitrateMbps;
+    shareSystemAudio_ = settings_.audio.shareSystemAudio;
+    controller_->setAudioDevices(settings_.audio.captureDeviceId, settings_.audio.playbackDeviceId);
+    controller_->setMicrophoneGain(settings_.audio.microphoneGain);
+    controller_->setMasterVolume(static_cast<float>(settings_.audio.masterVolume) / 100.0F);
+    controller_->setVideoBitrate(static_cast<double>(settings_.video.bitrateMbps) * 1000000.0);
+
     buildUi();
+
+    auto* settingsShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+,")), this);
+    connect(settingsShortcut, &QShortcut::activated, this, &MainWindow::openSettings);
 
     connect(controller_, &SessionController::connectionStateChanged, this, &MainWindow::onConnectionStateChanged);
     connect(controller_, &SessionController::sessionChanged, this, &MainWindow::onSessionChanged);
@@ -94,7 +174,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     connect(controller_, &SessionController::videoFrameReceived, this, &MainWindow::onVideoFrameReceived);
     connect(controller_, &SessionController::chatMessageReceived, this,
             [this](const quint32 senderId, const QString& senderName, const QString& text) {
-        chatView_->appendPlainText(QStringLiteral("%1 (#%2): %3").arg(senderName).arg(senderId).arg(text));
+        appendChat(senderName, senderId, text);
     });
 
     auto* levelTimer = new QTimer(this);
@@ -106,8 +186,26 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     shareTimer_->setInterval(100);
     connect(shareTimer_, &QTimer::timeout, this, &MainWindow::captureScreenFrame);
 
+    // RegisterHotKey only reports the press; this timer watches the key state to
+    // detect the release and close the microphone again.
+    pushToTalkTimer_ = new QTimer(this);
+    pushToTalkTimer_->setInterval(40);
+    connect(pushToTalkTimer_, &QTimer::timeout, this, [this] {
+        if (!pushToTalkHeld_) {
+            pushToTalkTimer_->stop();
+            return;
+        }
+        if ((GetAsyncKeyState(pushToTalkVirtualKey_) & 0x8000) == 0) setPushToTalkHeld(false);
+    });
+    applyPushToTalkSettings();
+
     setWindowTitle(QStringLiteral("VibeZ"));
+    setWindowIcon(QIcon(vibez::ui::icons::appIcon(256)));
+    setupTray();
+    registerGlobalHotkeys();
     resize(1120, 720);
+    if (!settings_.windowGeometry.isEmpty()) restoreGeometry(settings_.windowGeometry);
+    setStageMode(StageModeFromName(settings_.stage.mode), false);
     showConnectPage();
     updateAudioLabel();
     updateStatusBar();
@@ -127,52 +225,77 @@ void MainWindow::buildUi() {
     pages_->addWidget(connectPage_);
     pages_->addWidget(roomPage_);
     setCentralWidget(pages_);
-    statusBar()->showMessage(QStringLiteral("Desconectado"));
 }
 
 QWidget* MainWindow::buildConnectPage() {
     auto* page = new QWidget;
+    page->setObjectName(QStringLiteral("rail"));
     auto* outer = new QVBoxLayout(page);
     outer->setContentsMargins(24, 24, 24, 24);
     outer->addStretch(1);
 
     auto* card = new QWidget;
     card->setObjectName(QStringLiteral("card"));
-    card->setMaximumWidth(480);
+    card->setFixedWidth(460);
     auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(32, 28, 32, 28);
-    layout->setSpacing(14);
+    layout->setContentsMargins(32, 32, 32, 28);
+    layout->setSpacing(16);
 
-    auto* title = new QLabel(QStringLiteral("VibeZ"));
+    auto* logoRow = new QHBoxLayout;
+    auto* logo = new QLabel;
+    logo->setPixmap(vibez::ui::icons::avatar(QStringLiteral("VibeZ"), 56));
+    logo->setFixedSize(56, 56);
+    auto* titleColumn = new QVBoxLayout;
+    titleColumn->setSpacing(0);
+    auto* title = new QLabel(QStringLiteral("Bem-vindo ao VibeZ"));
     title->setObjectName(QStringLiteral("appTitle"));
-    auto* subtitle = new QLabel(QStringLiteral("Voz de baixa latência para Windows"));
+    auto* subtitle = new QLabel(QStringLiteral("Voz e tela para o seu grupo, sem complicação."));
     subtitle->setObjectName(QStringLiteral("appSubtitle"));
-    layout->addWidget(title);
-    layout->addWidget(subtitle);
-    layout->addSpacing(8);
+    titleColumn->addWidget(title);
+    titleColumn->addWidget(subtitle);
+    logoRow->addWidget(logo, 0, Qt::AlignTop);
+    logoRow->addSpacing(14);
+    logoRow->addLayout(titleColumn, 1);
+    layout->addLayout(logoRow);
+    layout->addSpacing(4);
 
-    auto* form = new QFormLayout;
-    form->setSpacing(10);
-    nicknameEdit_ = new QLineEdit(QStringLiteral("Convidado"));
+    auto* nicknameLabel = SectionLabel(QStringLiteral("COMO QUER SER CHAMADO"));
+    nicknameEdit_ = new QLineEdit;
     nicknameEdit_->setMaxLength(32);
     nicknameEdit_->setPlaceholderText(QStringLiteral("Seu apelido"));
-    hostEdit_ = new QLineEdit(QStringLiteral("127.0.0.1"));
-    hostEdit_->setPlaceholderText(QStringLiteral("Endereço IPv4 do servidor"));
+    nicknameEdit_->setText(settings_.identity.nickname);
+    layout->addWidget(nicknameLabel);
+    layout->addWidget(nicknameEdit_);
+
+    auto* serverLabel = SectionLabel(QStringLiteral("SERVIDOR"));
+    auto* serverRow = new QHBoxLayout;
+    serverRow->setSpacing(8);
+    hostEdit_ = new QLineEdit;
+    hostEdit_->setPlaceholderText(QStringLiteral("Endereço IPv4"));
+    hostEdit_->setText(settings_.identity.host);
     portSpin_ = new QSpinBox;
     portSpin_->setRange(1, 65535);
-    portSpin_->setValue(28765);
-    form->addRow(QStringLiteral("Apelido"), nicknameEdit_);
-    form->addRow(QStringLiteral("Servidor"), hostEdit_);
-    form->addRow(QStringLiteral("Porta"), portSpin_);
-    layout->addLayout(form);
+    portSpin_->setValue(settings_.identity.port);
+    portSpin_->setFixedWidth(96);
+    serverRow->addWidget(hostEdit_, 1);
+    serverRow->addWidget(portSpin_, 0);
+    layout->addWidget(serverLabel);
+    layout->addLayout(serverRow);
 
     connectButton_ = new QPushButton(QStringLiteral("Conectar"));
     connectButton_->setObjectName(QStringLiteral("primaryButton"));
     connectButton_->setDefault(true);
+    connectButton_->setCursor(Qt::PointingHandCursor);
+    auto* settingsButton = new QPushButton(QStringLiteral("Configurações de áudio"));
+    settingsButton->setObjectName(QStringLiteral("ghostButton"));
+    settingsButton->setToolTip(
+        QStringLiteral("Escolher microfone, alto-falante, apelido e qualidade do vídeo (Ctrl+,)."));
+    connect(settingsButton, &QPushButton::clicked, this, &MainWindow::openSettings);
     auto* buttonRow = new QHBoxLayout;
+    buttonRow->addWidget(settingsButton, 0);
     buttonRow->addStretch(1);
     buttonRow->addWidget(connectButton_, 0);
-    buttonRow->addStretch(1);
+    layout->addSpacing(4);
     layout->addLayout(buttonRow);
 
     connectStatus_ = new QLabel(QStringLiteral("Informe o servidor para entrar."));
@@ -185,7 +308,8 @@ QWidget* MainWindow::buildConnectPage() {
     connectAudio_->setWordWrap(true);
     layout->addWidget(connectAudio_);
 
-    auto* note = new QLabel(QStringLiteral("Sem autenticação ou TLS nesta versão. Áudio usa os dispositivos padrão do Windows."));
+    auto* note = new QLabel(QStringLiteral("Sem autenticação ou TLS nesta versão. Em Configurações você escolhe o "
+                                           "microfone, o alto-falante e o atalho de push-to-talk."));
     note->setObjectName(QStringLiteral("hint"));
     note->setWordWrap(true);
     layout->addWidget(note);
@@ -201,174 +325,520 @@ QWidget* MainWindow::buildConnectPage() {
 
 QWidget* MainWindow::buildRoomPage() {
     auto* page = new QWidget;
-    auto* layout = new QVBoxLayout(page);
-    layout->setContentsMargins(12, 12, 12, 8);
-    layout->setSpacing(10);
+    page->setObjectName(QStringLiteral("shell"));
+    page->setAttribute(Qt::WA_StyledBackground, true);
 
-    auto* toolbar = new QHBoxLayout;
-    toolbar->setSpacing(8);
-    micButton_ = new QPushButton(QStringLiteral("Microfone ativo"));
-    micButton_->setCheckable(true);
-    micButton_->setChecked(true);
-    micButton_->setToolTip(QStringLiteral("Clique para silenciar seu microfone."));
-    shareButton_ = new QPushButton(QStringLiteral("Compartilhar tela"));
+    auto* layout = new QHBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(buildRail());
+    layout->addWidget(buildSidebar());
+    layout->addWidget(buildContent(), 1);
+    layout->addWidget(buildMemberPanel());
+
+    connect(micButton_, &QPushButton::toggled, this, &MainWindow::toggleMicrophone);
+    connect(deafenButton_, &QPushButton::toggled, this, &MainWindow::toggleDeafen);
+    connect(shareButton_, &QPushButton::toggled, this, &MainWindow::toggleSharing);
+    connect(keyframeButton_, &QPushButton::clicked, this, &MainWindow::requestKeyframeFromSelection);
+    connect(restartAudioButton_, &QPushButton::clicked, this, &MainWindow::restartAudio);
+    connect(settingsButton_, &QPushButton::clicked, this, &MainWindow::openSettings);
+    connect(disconnectButton_, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
+
+    connect(channelList_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) { onJoinSelectedChannel(); });
+    connect(newChannelButton_, &QPushButton::clicked, this, &MainWindow::onCreateChannel);
+    connect(newChannelEdit_, &QLineEdit::returnPressed, this, &MainWindow::onCreateChannel);
+    connect(chatInput_, &QLineEdit::returnPressed, this, &MainWindow::sendChat);
+
+    // MemberList owns the per-user controls; MainWindow only keeps the session
+    // state in sync so a rebuilt list still shows the chosen values.
+    connect(memberList_, &MemberList::voiceVolumeChanged, this, [this](const quint32 id, const int percent) {
+        userVolumes_.insert(id, percent);
+        controller_->setUserVolume(id, static_cast<float>(percent) / 100.0F);
+        rememberUserAudio(id);
+    });
+    connect(memberList_, &MemberList::screenVolumeChanged, this, [this](const quint32 id, const int percent) {
+        userScreenVolumes_.insert(id, percent);
+        controller_->setUserScreenVolume(id, static_cast<float>(percent) / 100.0F);
+        rememberUserAudio(id);
+    });
+    connect(memberList_, &MemberList::mutedForMeToggled, this, [this](const quint32 id, const bool muted) {
+        if (muted) userPlaybackMuted_.insert(id);
+        else userPlaybackMuted_.remove(id);
+        controller_->setUserMuted(id, muted);
+        // A mute is a deliberate, discrete action: persist it right away so it
+        // survives even if the client is killed instead of closed.
+        rememberUserAudio(id);
+        settings_.Save();
+        refreshMemberList();
+    });
+    connect(memberList_, &MemberList::keyframeRequested, this, [this](const quint32 id) {
+        if (id == 0 || id == controller_->sessionId()) {
+            appendLog(QStringLiteral("Selecione outro participante para pedir um keyframe."));
+            return;
+        }
+        if (!controller_->requestKeyframe(id)) appendLog(QStringLiteral("Não foi possível pedir o keyframe."));
+        else appendLog(QStringLiteral("Keyframe solicitado a #%1.").arg(id));
+    });
+
+    return page;
+}
+
+QWidget* MainWindow::buildRail() {
+    auto* rail = new QWidget;
+    rail->setObjectName(QStringLiteral("rail"));
+    rail->setAttribute(Qt::WA_StyledBackground, true);
+    rail->setFixedWidth(72);
+
+    auto* layout = new QVBoxLayout(rail);
+    layout->setContentsMargins(0, 12, 0, 12);
+    layout->setSpacing(8);
+
+    railServerButton_ = new QPushButton(QStringLiteral("V"));
+    railServerButton_->setObjectName(QStringLiteral("railButton"));
+    railServerButton_->setFixedSize(48, 48);
+    railServerButton_->setToolTip(QStringLiteral("Servidor conectado"));
+    railServerButton_->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(railServerButton_, 0, Qt::AlignHCenter);
+
+    auto* separator = new QFrame;
+    separator->setObjectName(QStringLiteral("railSeparator"));
+    separator->setFixedSize(32, 1);
+    layout->addWidget(separator, 0, Qt::AlignHCenter);
+
+    railAddButton_ = new QPushButton(QStringLiteral("+"));
+    railAddButton_->setObjectName(QStringLiteral("railAddButton"));
+    railAddButton_->setFixedSize(48, 48);
+    railAddButton_->setToolTip(QStringLiteral("Criar um canal"));
+    railAddButton_->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(railAddButton_, 0, Qt::AlignHCenter);
+    connect(railAddButton_, &QPushButton::clicked, this, [this] {
+        newChannelRow_->setVisible(!newChannelRow_->isVisible());
+        if (newChannelRow_->isVisible()) newChannelEdit_->setFocus();
+    });
+
+    layout->addStretch(1);
+
+    // A subtle badge mirrors Discord's server icon: the number of participants
+    // in the room, since VibeZ only joins one server at a time.
+    railBadge_ = new QLabel;
+    railBadge_->setObjectName(QStringLiteral("badge"));
+    railBadge_->setAttribute(Qt::WA_StyledBackground, true);
+    railBadge_->setAlignment(Qt::AlignCenter);
+    railBadge_->setFixedSize(20, 20);
+    railBadge_->setVisible(false);
+    layout->addWidget(railBadge_, 0, Qt::AlignHCenter);
+
+    return rail;
+}
+
+QWidget* MainWindow::buildSidebar() {
+    auto* sidebar = new QWidget;
+    sidebar->setObjectName(QStringLiteral("sidebar"));
+    sidebar->setAttribute(Qt::WA_StyledBackground, true);
+    sidebar->setFixedWidth(248);
+
+    auto* layout = new QVBoxLayout(sidebar);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto* serverBar = new QWidget;
+    serverBar->setObjectName(QStringLiteral("headerBar"));
+    serverBar->setAttribute(Qt::WA_StyledBackground, true);
+    serverBar->setFixedHeight(48);
+    auto* serverLayout = new QHBoxLayout(serverBar);
+    serverLayout->setContentsMargins(16, 0, 8, 0);
+    serverLayout->setSpacing(4);
+    serverName_ = new QLabel(QStringLiteral("VibeZ"));
+    serverName_->setObjectName(QStringLiteral("serverName"));
+    serverMenuButton_ = IconButton("Opções do servidor", vibez::ui::icons::Glyph::ChevronDown);
+    serverMenuButton_->setFixedSize(24, 24);
+    serverMenuButton_->setIconSize(QSize(16, 16));
+    connect(serverMenuButton_, &QPushButton::clicked, this, [this] {
+        QMenu menu(this);
+        auto* settings = menu.addAction(QStringLiteral("Configurações do usuário"));
+        auto* disconnect = menu.addAction(QStringLiteral("Desconectar"));
+        const QAction* chosen = menu.exec(serverMenuButton_->mapToGlobal(QPoint(0, serverMenuButton_->height())));
+        if (chosen == settings) openSettings();
+        else if (chosen == disconnect) disconnectFromServer();
+    });
+    serverLayout->addWidget(serverName_, 1);
+    serverLayout->addWidget(serverMenuButton_);
+    layout->addWidget(serverBar);
+
+    auto* channelHeader = new QWidget;
+    auto* channelHeaderLayout = new QHBoxLayout(channelHeader);
+    channelHeaderLayout->setContentsMargins(16, 14, 8, 4);
+    channelHeaderLayout->setSpacing(4);
+    channelHeaderLayout->addWidget(SectionLabel(QStringLiteral("CANAIS DE VOZ")), 1);
+    auto* addChannel = IconButton("Criar canal", vibez::ui::icons::Glyph::Plus);
+    addChannel->setFixedSize(20, 20);
+    addChannel->setIconSize(QSize(14, 14));
+    connect(addChannel, &QPushButton::clicked, this, [this] {
+        newChannelRow_->setVisible(!newChannelRow_->isVisible());
+        if (newChannelRow_->isVisible()) newChannelEdit_->setFocus();
+    });
+    channelHeaderLayout->addWidget(addChannel);
+    layout->addWidget(channelHeader);
+
+    channelList_ = new QListWidget;
+    channelList_->setObjectName(QStringLiteral("channelList"));
+    channelList_->setFrameShape(QFrame::NoFrame);
+    channelList_->setFocusPolicy(Qt::NoFocus);
+    channelList_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    channelList_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    channelList_->setToolTip(QStringLiteral("Clique em um canal para entrar."));
+    layout->addWidget(channelList_, 1);
+
+    newChannelRow_ = new QWidget;
+    auto* createRow = new QHBoxLayout(newChannelRow_);
+    createRow->setContentsMargins(12, 4, 12, 4);
+    createRow->setSpacing(4);
+    newChannelEdit_ = new QLineEdit;
+    newChannelEdit_->setPlaceholderText(QStringLiteral("Novo canal"));
+    newChannelEdit_->setMaxLength(64);
+    newChannelButton_ = IconButton("Criar canal", vibez::ui::icons::Glyph::Plus);
+    connect(newChannelButton_, &QPushButton::clicked, this, &MainWindow::onCreateChannel);
+    connect(newChannelEdit_, &QLineEdit::returnPressed, this, &MainWindow::onCreateChannel);
+    createRow->addWidget(newChannelEdit_, 1);
+    createRow->addWidget(newChannelButton_);
+    newChannelRow_->setVisible(false);
+    layout->addWidget(newChannelRow_);
+
+    layout->addWidget(buildVoicePanel());
+    layout->addWidget(buildUserPanel());
+
+    return sidebar;
+}
+
+QWidget* MainWindow::buildVoicePanel() {
+    auto* panel = new QWidget;
+    panel->setObjectName(QStringLiteral("voicePanel"));
+    panel->setAttribute(Qt::WA_StyledBackground, true);
+    auto* layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(12, 8, 12, 8);
+    layout->setSpacing(4);
+
+    auto* titleRow = new QHBoxLayout;
+    titleRow->setSpacing(6);
+    currentChannel_ = new QLabel(QStringLiteral("Sem canal"));
+    currentChannel_->setObjectName(QStringLiteral("userName"));
+    shareButton_ = IconButton("Compartilhar a tela com o canal", vibez::ui::icons::Glyph::Monitor);
     shareButton_->setCheckable(true);
-    shareButton_->setToolTip(QStringLiteral("Selecione uma tela para compartilhar com o canal."));
-    keyframeButton_ = new QPushButton(QStringLiteral("Pedir keyframe"));
-    keyframeButton_->setToolTip(QStringLiteral("Solicita um keyframe ao participante selecionado."));
-    restartAudioButton_ = new QPushButton(QStringLiteral("Reiniciar áudio"));
-    restartAudioButton_->setToolTip(QStringLiteral("Recria a captura e a reprodução de áudio sem desconectar."));
-    disconnectButton_ = new QPushButton(QStringLiteral("Desconectar"));
+    shareButton_->setFixedSize(26, 26);
+    shareButton_->setIconSize(QSize(16, 16));
+    titleRow->addWidget(currentChannel_, 1);
+    titleRow->addWidget(shareButton_);
+    layout->addLayout(titleRow);
 
+    voiceStatus_ = new QLabel(QStringLiteral("Não conectado à voz"));
+    voiceStatus_->setObjectName(QStringLiteral("memberStatus"));
+    layout->addWidget(voiceStatus_);
+
+    audioLabel_ = new QLabel;
+    audioLabel_->setObjectName(QStringLiteral("hint"));
+    audioLabel_->setWordWrap(true);
+    layout->addWidget(audioLabel_);
+
+    auto* levelRow = new QHBoxLayout;
+    levelRow->setSpacing(8);
+    auto* levelIcon = new QLabel;
+    levelIcon->setPixmap(vibez::ui::icons::pixmap(vibez::ui::icons::Glyph::Speaker,
+                                                  QColor(vibez::ui::theme::kMutedDim), 14));
     localLevel_ = new QProgressBar;
     localLevel_->setRange(0, 100);
     localLevel_->setValue(0);
     localLevel_->setTextVisible(false);
-    localLevel_->setFixedWidth(120);
-    localLevel_->setFixedHeight(10);
+    localLevel_->setFixedHeight(6);
     localLevel_->setToolTip(QStringLiteral("Nível do seu microfone"));
-    audioLabel_ = new QLabel;
-    audioLabel_->setObjectName(QStringLiteral("hint"));
+    levelRow->addWidget(levelIcon);
+    levelRow->addWidget(localLevel_, 1);
+    layout->addLayout(levelRow);
 
-    toolbar->addWidget(micButton_);
-    toolbar->addWidget(shareButton_);
-    toolbar->addWidget(keyframeButton_);
-    toolbar->addWidget(restartAudioButton_);
-    toolbar->addSpacing(12);
-    toolbar->addWidget(new QLabel(QStringLiteral("Nível")));
-    toolbar->addWidget(localLevel_);
-    toolbar->addWidget(audioLabel_);
-    toolbar->addStretch(1);
-    toolbar->addWidget(disconnectButton_);
-    layout->addLayout(toolbar);
+    return panel;
+}
 
-    auto* splitter = new QSplitter(Qt::Horizontal);
-    splitter->setChildrenCollapsible(false);
+QWidget* MainWindow::buildUserPanel() {
+    auto* panel = new QWidget;
+    panel->setObjectName(QStringLiteral("userPanel"));
+    panel->setAttribute(Qt::WA_StyledBackground, true);
+    auto* layout = new QHBoxLayout(panel);
+    layout->setContentsMargins(8, 6, 8, 6);
+    layout->setSpacing(5);
 
-    auto* left = new QWidget;
-    auto* leftLayout = new QVBoxLayout(left);
-    leftLayout->setContentsMargins(0, 0, 0, 0);
-    leftLayout->setSpacing(8);
-    currentChannel_ = MakeTitle(QStringLiteral("Canal atual: —"));
-    channelList_ = new QListWidget;
-    channelList_->setToolTip(QStringLiteral("Clique duas vezes em um canal para entrar."));
-    auto* createRow = new QHBoxLayout;
-    newChannelEdit_ = new QLineEdit;
-    newChannelEdit_->setPlaceholderText(QStringLiteral("Nome do novo canal"));
-    newChannelEdit_->setMaxLength(64);
-    auto* createButton = new QPushButton(QStringLiteral("Criar"));
-    createRow->addWidget(newChannelEdit_, 1);
-    createRow->addWidget(createButton);
-    joinButton_ = new QPushButton(QStringLiteral("Entrar no canal"));
-    leaveButton_ = new QPushButton(QStringLiteral("Voltar ao Lobby"));
-    leftLayout->addWidget(currentChannel_);
-    leftLayout->addWidget(channelList_, 1);
-    leftLayout->addLayout(createRow);
-    leftLayout->addWidget(joinButton_);
-    leftLayout->addWidget(leaveButton_);
-    left->setMinimumWidth(260);
+    userAvatar_ = new QLabel;
+    userAvatar_->setFixedSize(32, 32);
+    userAvatar_->setPixmap(vibez::ui::icons::avatar(settings_.identity.nickname, 32));
 
-    auto* right = new QSplitter(Qt::Vertical);
-    right->setChildrenCollapsible(false);
-    auto* usersPanel = new QWidget;
-    auto* usersLayout = new QVBoxLayout(usersPanel);
-    usersLayout->setContentsMargins(0, 0, 0, 0);
-    usersLayout->setSpacing(8);
-    usersLayout->addWidget(MakeTitle(QStringLiteral("Participantes")));
-    userTable_ = new QTableWidget(0, 8);
-    userTable_->setHorizontalHeaderLabels({QStringLiteral("Participante"), QStringLiteral("ID"),
-                                           QStringLiteral("Canal"), QStringLiteral("Estado"),
-                                           QStringLiteral("Nível"), QStringLiteral("Volume"),
-                                           QStringLiteral("Tela"), QStringLiteral("Áudio")});
-    userTable_->verticalHeader()->setVisible(false);
-    userTable_->verticalHeader()->setDefaultSectionSize(34);
-    userTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    userTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    userTable_->setSelectionMode(QAbstractItemView::SingleSelection);
-    userTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    userTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    userTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    userTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    userTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    userTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
-    userTable_->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
-    userTable_->horizontalHeader()->setSectionResizeMode(7, QHeaderView::ResizeToContents);
-    usersLayout->addWidget(userTable_, 1);
+    auto* textColumn = new QVBoxLayout;
+    textColumn->setContentsMargins(0, 0, 0, 0);
+    textColumn->setSpacing(0);
+    userName_ = new QLabel(settings_.identity.nickname.isEmpty() ? QStringLiteral("Convidado")
+                                                                : settings_.identity.nickname);
+    userName_->setObjectName(QStringLiteral("userName"));
+    userTag_ = new QLabel(QStringLiteral("Desconectado"));
+    userTag_->setObjectName(QStringLiteral("userTag"));
+    textColumn->addWidget(userName_);
+    textColumn->addWidget(userTag_);
+    layout->addWidget(userAvatar_);
+    layout->addLayout(textColumn, 1);
 
-    auto* screenPanel = new QWidget;
-    auto* screenLayout = new QVBoxLayout(screenPanel);
-    screenLayout->setContentsMargins(0, 0, 0, 0);
-    screenLayout->setSpacing(8);
-    screenViewerTitle_ = MakeTitle(QStringLiteral("Compartilhamento de tela"));
-    screenViewer_ = new QLabel(QStringLiteral("Nenhuma tela sendo recebida."));
-    screenViewer_->setObjectName(QStringLiteral("hint"));
-    screenViewer_->setAlignment(Qt::AlignCenter);
-    screenViewer_->setMinimumHeight(230);
-    screenViewer_->setStyleSheet(QStringLiteral("background: #090b0f; border: 1px solid #2c313a; border-radius: 8px;"));
-    screenLayout->addWidget(screenViewerTitle_);
-    screenLayout->addWidget(screenViewer_, 1);
+    micButton_ = IconButton("Silenciar microfone", vibez::ui::icons::Glyph::Mic,
+                            QColor(vibez::ui::theme::kGreen));
+    micButton_->setCheckable(true);
+    micButton_->setChecked(true);
+    micButton_->setFixedSize(26, 26);
+    micButton_->setIconSize(QSize(16, 16));
 
-    auto* logPanel = new QWidget;
-    auto* logLayout = new QVBoxLayout(logPanel);
-    logLayout->setContentsMargins(0, 0, 0, 0);
-    logLayout->setSpacing(8);
-    logLayout->addWidget(MakeTitle(QStringLiteral("Registro")));
-    logView_ = new QPlainTextEdit;
-    logView_->setReadOnly(true);
-    logView_->setMaximumBlockCount(500);
-    logLayout->addWidget(logView_, 1);
+    deafenButton_ = IconButton("Ensurdecer (Ctrl+Shift+D)", vibez::ui::icons::Glyph::Headphones,
+                               QColor(vibez::ui::theme::kMuted));
+    deafenButton_->setCheckable(true);
+    deafenButton_->setFixedSize(26, 26);
+    deafenButton_->setIconSize(QSize(16, 16));
+
+    settingsButton_ = IconButton("Configurações (Ctrl+,)", vibez::ui::icons::Glyph::Gear);
+    settingsButton_->setFixedSize(26, 26);
+    settingsButton_->setIconSize(QSize(16, 16));
+
+    disconnectButton_ = IconButton("Desconectar", vibez::ui::icons::Glyph::Hangup,
+                                   QColor(vibez::ui::theme::kRed));
+    disconnectButton_->setFixedSize(26, 26);
+    disconnectButton_->setIconSize(QSize(16, 16));
+
+    layout->addWidget(micButton_);
+    layout->addWidget(deafenButton_);
+    layout->addWidget(settingsButton_);
+    layout->addWidget(disconnectButton_);
+
+    return panel;
+}
+
+QWidget* MainWindow::buildContent() {
+    auto* content = new QWidget;
+    content->setObjectName(QStringLiteral("content"));
+    content->setAttribute(Qt::WA_StyledBackground, true);
+    auto* layout = new QVBoxLayout(content);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto* header = new QWidget;
+    header->setObjectName(QStringLiteral("headerBar"));
+    header->setAttribute(Qt::WA_StyledBackground, true);
+    header->setFixedHeight(48);
+    auto* headerLayout = new QHBoxLayout(header);
+    headerLayout->setContentsMargins(16, 0, 12, 0);
+    headerLayout->setSpacing(8);
+
+    auto* hash = new QLabel;
+    hash->setPixmap(vibez::ui::icons::pixmap(vibez::ui::icons::Glyph::Hash,
+                                             QColor(vibez::ui::theme::kMutedDim), 20));
+    headerChannel_ = new QLabel(QStringLiteral("Nenhum canal"));
+    headerChannel_->setObjectName(QStringLiteral("channelTitle"));
+    statusPill_ = new QLabel(QStringLiteral("Desconectado"));
+    statusPill_->setObjectName(QStringLiteral("statusPill"));
+    headerLayout->addWidget(hash);
+    headerLayout->addWidget(headerChannel_);
+    headerLayout->addWidget(statusPill_);
+    headerLayout->addStretch(1);
+
+    keyframeButton_ = IconButton("Pedir keyframe ao participante selecionado", vibez::ui::icons::Glyph::Camera);
+    restartAudioButton_ = IconButton("Reiniciar áudio", vibez::ui::icons::Glyph::Restart);
+    headerLayout->addWidget(VerticalSeparator());
+    headerLayout->addWidget(keyframeButton_);
+    headerLayout->addWidget(restartAudioButton_);
+    layout->addWidget(header);
+
+    auto* stage = new QWidget;
+    stage->setObjectName(QStringLiteral("stage"));
+    stage->setAttribute(Qt::WA_StyledBackground, true);
+    auto* stageLayout = new QVBoxLayout(stage);
+    stageLayout->setContentsMargins(12, 12, 12, 8);
+    stageLayout->setSpacing(8);
+
+    stageView_ = new vibez::ui::ScreenStage;
+    stageView_->setMinimumHeight(180);
+    connect(stageView_, &vibez::ui::ScreenStage::doubleClicked, this, &MainWindow::toggleStageFullScreen);
+    stageLayout->addWidget(stageView_, 1);
+
+    stageBar_ = new QWidget;
+    stageBar_->setObjectName(QStringLiteral("stageBar"));
+    stageBar_->setAttribute(Qt::WA_StyledBackground, true);
+    auto* stageBarLayout = new QHBoxLayout(stageBar_);
+    stageBarLayout->setContentsMargins(10, 6, 10, 6);
+    stageBarLayout->setSpacing(6);
+    stageInfo_ = new QLabel(QStringLiteral("Nenhuma transmissão"));
+    stageInfo_->setObjectName(QStringLiteral("hint"));
+
+    const auto makeModeButton = [stageBarLayout](const QString& text, const QString& tooltip) {
+        auto* button = new QPushButton(text);
+        button->setObjectName(QStringLiteral("ghostButton"));
+        button->setCheckable(true);
+        button->setToolTip(tooltip);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFixedHeight(24);
+        stageBarLayout->addWidget(button);
+        return button;
+    };
+    const auto makeStageButton = [stageBarLayout](const QString& tooltip, const vibez::ui::icons::Glyph glyph) {
+        QPushButton* button = IconButton(tooltip.toStdString(), glyph);
+        button->setCheckable(true);
+        button->setFixedSize(24, 24);
+        button->setIconSize(QSize(14, 14));
+        stageBarLayout->addWidget(button);
+        return button;
+    };
+
+    stageBarLayout->addWidget(stageInfo_, 1);
+    stageFitButton_ = makeModeButton(QStringLiteral("Ajustar"),
+                                     QStringLiteral("Ajustar: a tela inteira cabe na janela"));
+    stageFillButton_ = makeModeButton(QStringLiteral("Preencher"),
+                                      QStringLiteral("Preencher: ocupa a janela, cortando as bordas"));
+    stageActualButton_ = makeModeButton(QStringLiteral("1:1"),
+                                        QStringLiteral("Tamanho real, sem escala"));
+    stageFitButton_->setChecked(true);
+    stageBarLayout->addWidget(VerticalSeparator());
+    stagePipButton_ = makeStageButton(QStringLiteral("Janela flutuante (PiP)"), vibez::ui::icons::Glyph::Pip);
+    stageFullScreenButton_ = makeStageButton(QStringLiteral("Tela cheia (F11)"),
+                                             vibez::ui::icons::Glyph::Fullscreen);
+    connect(stageFitButton_, &QPushButton::clicked, this, [this] { setStageMode(vibez::ui::ScreenStage::Mode::Fit); });
+    connect(stageFillButton_, &QPushButton::clicked, this, [this] { setStageMode(vibez::ui::ScreenStage::Mode::Fill); });
+    connect(stageActualButton_, &QPushButton::clicked, this, [this] { setStageMode(vibez::ui::ScreenStage::Mode::Actual); });
+    connect(stagePipButton_, &QPushButton::clicked, this, &MainWindow::toggleStagePip);
+    connect(stageFullScreenButton_, &QPushButton::clicked, this, &MainWindow::toggleStageFullScreen);
+    stageBarLayout->addWidget(VerticalSeparator());
+
+    stageVolumeLabel_ = new QLabel(QStringLiteral("100%"));
+    stageVolumeLabel_->setObjectName(QStringLiteral("hint"));
+    stageVolume_ = new QSlider(Qt::Horizontal);
+    stageVolume_->setRange(0, 150);
+    stageVolume_->setValue(100);
+    stageVolume_->setFixedWidth(120);
+    stageVolume_->setToolTip(QStringLiteral("Volume do som da tela transmitida"));
+    connect(stageVolume_, &QSlider::valueChanged, this, [this](const int percent) {
+        stageVolumeLabel_->setText(QStringLiteral("%1%").arg(percent));
+        if (viewingUserId_ == 0) return;
+        userScreenVolumes_.insert(viewingUserId_, percent);
+        controller_->setUserScreenVolume(viewingUserId_, static_cast<float>(percent) / 100.0F);
+        rememberUserAudio(viewingUserId_);
+    });
+    // Slider drags fire valueChanged continuously; persist once the user lets go.
+    connect(stageVolume_, &QSlider::sliderReleased, this, [this] { settings_.Save(); });
+    auto* volumeIcon = new QLabel;
+    volumeIcon->setPixmap(vibez::ui::icons::pixmap(vibez::ui::icons::Glyph::Speaker,
+                                                   QColor(vibez::ui::theme::kMutedDim), 14));
+    stageBarLayout->addWidget(volumeIcon);
+    stageBarLayout->addWidget(stageVolume_);
+    stageBarLayout->addWidget(stageVolumeLabel_);
+    stageBar_->setVisible(false);
+    stageLayout->addWidget(stageBar_);
+
+    // F11 mirrors the header button and works while the stage has focus.
+    auto* fullScreenShortcut = new QShortcut(QKeySequence(Qt::Key_F11), this);
+    connect(fullScreenShortcut, &QShortcut::activated, this, &MainWindow::toggleStageFullScreen);
+    refreshStageButtons();
 
     auto* chatPanel = new QWidget;
+    chatPanel->setObjectName(QStringLiteral("chatPanel"));
+    chatPanel->setAttribute(Qt::WA_StyledBackground, true);
     auto* chatLayout = new QVBoxLayout(chatPanel);
     chatLayout->setContentsMargins(0, 0, 0, 0);
-    chatLayout->setSpacing(8);
-    chatLayout->addWidget(MakeTitle(QStringLiteral("Chat do canal")));
+    chatLayout->setSpacing(0);
+
+    auto* tabs = new QWidget;
+    auto* tabsLayout = new QHBoxLayout(tabs);
+    tabsLayout->setContentsMargins(16, 8, 16, 0);
+    tabsLayout->setSpacing(4);
+    chatTabButton_ = new QPushButton(QStringLiteral("Chat"));
+    chatTabButton_->setObjectName(QStringLiteral("ghostButton"));
+    chatTabButton_->setCheckable(true);
+    chatTabButton_->setChecked(true);
+    chatTabButton_->setCursor(Qt::PointingHandCursor);
+    logTabButton_ = new QPushButton(QStringLiteral("Registro"));
+    logTabButton_->setObjectName(QStringLiteral("ghostButton"));
+    logTabButton_->setCheckable(true);
+    logTabButton_->setCursor(Qt::PointingHandCursor);
+    connect(chatTabButton_, &QPushButton::clicked, this, [this] { setChatMode(false); });
+    connect(logTabButton_, &QPushButton::clicked, this, [this] { setChatMode(true); });
+    tabsLayout->addWidget(chatTabButton_);
+    tabsLayout->addWidget(logTabButton_);
+    tabsLayout->addStretch(1);
+    chatLayout->addWidget(tabs);
+
     chatView_ = new QPlainTextEdit;
+    chatView_->setObjectName(QStringLiteral("chatView"));
     chatView_->setReadOnly(true);
-    chatView_->setMaximumBlockCount(300);
+    chatView_->setMaximumBlockCount(500);
     chatView_->setPlaceholderText(QStringLiteral("As mensagens deste canal aparecem aqui."));
-    chatLayout->addWidget(chatView_, 1);
-    auto* chatRow = new QHBoxLayout;
+    logView_ = new QPlainTextEdit;
+    logView_->setObjectName(QStringLiteral("logView"));
+    logView_->setReadOnly(true);
+    logView_->setMaximumBlockCount(500);
+    chatStack_ = new QStackedWidget;
+    chatStack_->addWidget(chatView_);
+    chatStack_->addWidget(logView_);
+    auto* padding = new QWidget;
+    auto* paddingLayout = new QVBoxLayout(padding);
+    paddingLayout->setContentsMargins(16, 4, 8, 4);
+    paddingLayout->addWidget(chatStack_);
+    chatLayout->addWidget(padding, 1);
+
+    auto* composer = new QWidget;
+    composer->setObjectName(QStringLiteral("composer"));
+    composer->setAttribute(Qt::WA_StyledBackground, true);
+    auto* composerLayout = new QHBoxLayout(composer);
+    composerLayout->setContentsMargins(16, 4, 16, 12);
+    composerLayout->setSpacing(8);
     chatInput_ = new QLineEdit;
-    chatInput_->setPlaceholderText(QStringLiteral("Enviar mensagem para o canal…"));
+    chatInput_->setObjectName(QStringLiteral("composerInput"));
+    chatInput_->setPlaceholderText(QStringLiteral("Conversar em #canal"));
     chatInput_->setMaxLength(1000);
-    auto* sendChatButton = new QPushButton(QStringLiteral("Enviar"));
-    chatRow->addWidget(chatInput_, 1);
-    chatRow->addWidget(sendChatButton);
-    chatLayout->addLayout(chatRow);
+    auto* sendButton = new QPushButton;
+    sendButton->setObjectName(QStringLiteral("primaryButton"));
+    sendButton->setIcon(vibez::ui::icons::icon(vibez::ui::icons::Glyph::Send, QColor(QStringLiteral("#ffffff")), 16));
+    sendButton->setIconSize(QSize(16, 16));
+    sendButton->setFixedSize(38, 38);
+    sendButton->setToolTip(QStringLiteral("Enviar mensagem"));
+    sendButton->setCursor(Qt::PointingHandCursor);
+    connect(sendButton, &QPushButton::clicked, this, &MainWindow::sendChat);
+    composerLayout->addWidget(chatInput_, 1);
+    composerLayout->addWidget(sendButton);
+    chatLayout->addWidget(composer);
 
-    right->addWidget(screenPanel);
-    right->addWidget(usersPanel);
-    right->addWidget(chatPanel);
-    right->addWidget(logPanel);
-    right->setStretchFactor(0, 3);
-    right->setStretchFactor(1, 2);
-    right->setStretchFactor(2, 2);
-    right->setStretchFactor(3, 1);
-    right->setMinimumWidth(540);
+    layout->addWidget(stage, 3);
+    layout->addWidget(chatPanel, 2);
 
-    splitter->addWidget(left);
-    splitter->addWidget(right);
-    splitter->setStretchFactor(0, 0);
-    splitter->setStretchFactor(1, 1);
-    layout->addWidget(splitter, 1);
+    return content;
+}
 
-    connect(joinButton_, &QPushButton::clicked, this, &MainWindow::onJoinSelectedChannel);
-    connect(leaveButton_, &QPushButton::clicked, this, [this] {
-        if (controller_->leaveChannel()) appendLog(QStringLiteral("Voltando ao Lobby."));
-        else appendLog(QStringLiteral("Não foi possível sair do canal."));
-    });
-    connect(channelList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { onJoinSelectedChannel(); });
-    connect(createButton, &QPushButton::clicked, this, &MainWindow::onCreateChannel);
-    connect(newChannelEdit_, &QLineEdit::returnPressed, this, &MainWindow::onCreateChannel);
-    connect(sendChatButton, &QPushButton::clicked, this, &MainWindow::sendChat);
-    connect(chatInput_, &QLineEdit::returnPressed, this, &MainWindow::sendChat);
-    connect(micButton_, &QPushButton::toggled, this, &MainWindow::toggleMicrophone);
-    connect(shareButton_, &QPushButton::toggled, this, &MainWindow::toggleSharing);
-    connect(keyframeButton_, &QPushButton::clicked, this, &MainWindow::requestKeyframeFromSelection);
-    connect(restartAudioButton_, &QPushButton::clicked, this, &MainWindow::restartAudio);
-    connect(disconnectButton_, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
-    return page;
+QWidget* MainWindow::buildMemberPanel() {
+    auto* panel = new QWidget;
+    panel->setObjectName(QStringLiteral("panels"));
+    panel->setAttribute(Qt::WA_StyledBackground, true);
+    panel->setFixedWidth(240);
+    auto* layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto* header = new QWidget;
+    header->setObjectName(QStringLiteral("headerBar"));
+    header->setAttribute(Qt::WA_StyledBackground, true);
+    header->setFixedHeight(48);
+    auto* headerLayout = new QHBoxLayout(header);
+    headerLayout->setContentsMargins(16, 0, 16, 0);
+    headerLayout->setSpacing(6);
+    auto* icon = new QLabel;
+    icon->setPixmap(vibez::ui::icons::pixmap(vibez::ui::icons::Glyph::Users,
+                                             QColor(vibez::ui::theme::kMutedDim), 16));
+    memberCount_ = new QLabel(QStringLiteral("0"));
+    memberCount_->setObjectName(QStringLiteral("memberStatus"));
+    headerLayout->addWidget(icon);
+    headerLayout->addWidget(SectionLabel(QStringLiteral("PARTICIPANTES")), 1);
+    headerLayout->addWidget(memberCount_);
+    layout->addWidget(header);
+
+    memberList_ = new MemberList;
+    layout->addWidget(memberList_, 1);
+
+    return panel;
 }
 
 void MainWindow::setConnectionFields(const QString& host, const quint16 port, const QString& nickname) {
@@ -400,7 +870,11 @@ void MainWindow::connectToServer() {
     appendLog(QStringLiteral("Conectando a %1:%2 como %3…").arg(host).arg(portSpin_->value()).arg(nickname));
     if (!controller_->audioRunning()) {
         appendLog(QStringLiteral("Áudio indisponível: ") + controller_->audioError());
+    } else if (!controller_->microphoneRunning()) {
+        appendLog(QStringLiteral("Você está ouvindo o canal, mas o microfone não abriu: ") +
+                  controller_->microphoneError());
     }
+    if (pushToTalkEnabled_) controller_->setLocalMuted(true);
     qInfo("VibeZ: audio %s", controller_->audioRunning() ? "ativo" : "indisponivel");
 
     connectButton_->setEnabled(false);
@@ -428,6 +902,10 @@ void MainWindow::onConnectionStateChanged() {
     case ConnectionState::Disconnected:
         connectStatus_->setText(QStringLiteral("Desconectado."));
         if (restartAudioButton_) restartAudioButton_->setEnabled(false);
+        if (inRoom_) {
+            notifyIfAway(QStringLiteral("Desconectado"),
+                         QStringLiteral("A conexão com o servidor foi encerrada."));
+        }
         if (inRoom_ && controller_->isRunning()) {
             appendLog(QStringLiteral("Desconectado do servidor."));
             disconnectFromServer();
@@ -438,6 +916,7 @@ void MainWindow::onConnectionStateChanged() {
         break;
     case ConnectionState::Connected:
         connectStatus_->setText(QStringLiteral("Conectado."));
+        reconnectNotified_ = false;
         if (restartAudioButton_) restartAudioButton_->setEnabled(true);
         if (!inRoom_) {
             showRoomPage();
@@ -447,12 +926,22 @@ void MainWindow::onConnectionStateChanged() {
     case ConnectionState::Reconnecting:
         connectStatus_->setText(QStringLiteral("Conexão perdida; reconectando…"));
         if (inRoom_) appendLog(QStringLiteral("Conexão perdida; tentando reconectar…"));
+        if (!reconnectNotified_) {
+            reconnectNotified_ = true;
+            notifyIfAway(QStringLiteral("Conexão perdida"), QStringLiteral("Tentando reconectar…"));
+        }
         break;
     }
+    syncTray();
     updateStatusBar();
 }
 
 void MainWindow::onSessionChanged() {
+    if (controller_->sessionId() != 0 && muted_) {
+        // The tray can mute before a session exists; publish that intent as soon
+        // as the server assigns an id so the UI and the server agree.
+        controller_->setMuted(true);
+    }
     if (controller_->sessionId() != 0 && autoJoinChannel_ != 0) {
         const quint32 channelId = autoJoinChannel_;
         autoJoinChannel_ = 0;
@@ -468,16 +957,118 @@ void MainWindow::onChannelsChanged() {
     const QSignalBlocker blocker(channelList_);
     channelList_->clear();
     for (const auto& channel : controller_->channels()) {
-        auto* item = new QListWidgetItem(QStringLiteral("#%1  %2").arg(channel.id).arg(QString::fromStdString(channel.name)));
+        auto* item = new QListWidgetItem(QString::fromStdString(channel.name));
         item->setData(Qt::UserRole, channel.id);
+        item->setToolTip(QStringLiteral("Canal #%1 • clique para entrar").arg(channel.id));
+        item->setIcon(vibez::ui::icons::icon(vibez::ui::icons::Glyph::Hash,
+                                            QColor(vibez::ui::theme::kMutedDim), 16));
+        item->setSizeHint(QSize(0, 34));
         channelList_->addItem(item);
         if (channel.id == selected && selected != 0) channelList_->setCurrentItem(item);
     }
 }
 
 void MainWindow::onUsersChanged() {
-    updateUserRows();
-    updateStatusBar();
+    qInfo("VibeZ: participantes %d", static_cast<int>(controller_->users().size()));
+
+    const auto& users = controller_->users();
+    const quint32 selfId = controller_->sessionId();
+
+    QVector<vibez::ui::PresenceUser> snapshot;
+    snapshot.reserve(static_cast<qsizetype>(users.size()));
+    for (const auto& user : users) {
+        snapshot.push_back({user.id, QString::fromStdString(user.name), user.channel, user.sharing});
+    }
+
+    // The first snapshot describes the room as it already is when we join;
+    // announcing it would fire one notification per participant.
+    if (presencePrimed_ && tray_) {
+        const auto delta = vibez::ui::DiffPresence(knownUsers_, snapshot, selfId);
+        for (const auto& user : delta.joined) {
+            notifyIfAway(QStringLiteral("Entrou na call"),
+                         user.channel == 0
+                             ? QStringLiteral("%1 entrou no servidor.").arg(user.name)
+                             : QStringLiteral("%1 entrou em %2.").arg(user.name, channelName(user.channel)));
+        }
+        for (const auto& user : delta.startedSharing) {
+            notifyIfAway(QStringLiteral("Tela compartilhada"),
+                         QStringLiteral("%1 está compartilhando a tela.").arg(user.name));
+        }
+        for (const auto& user : delta.left) {
+            notifyIfAway(QStringLiteral("Saiu da call"), QStringLiteral("%1 saiu.").arg(user.name));
+        }
+    }
+
+    knownUsers_ = vibez::ui::IndexPresence(snapshot);
+    presencePrimed_ = true;
+
+    // The stream we are watching may have ended; clear the stage instead of
+    // leaving a frozen last frame behind (and close the extra windows).
+    if (viewingUserId_ != 0) {
+        const bool stillSharing = std::any_of(users.begin(), users.end(), [this](const auto& user) {
+            return user.id == viewingUserId_ && user.sharing;
+        });
+        if (!stillSharing) {
+            viewingUserId_ = 0;
+            stageBar_->setVisible(false);
+            stageInfo_->setText(QStringLiteral("Nenhuma transmissão"));
+            stageView_->clearFrame(QStringLiteral("A transmissão terminou."));
+            closeStageWindows();
+            refreshStageButtons();
+        }
+    }
+
+    applySavedUserAudio();
+    refreshMemberList();
+}
+
+void MainWindow::applySavedUserAudio() {
+    const quint32 selfId = controller_->sessionId();
+    const auto& users = controller_->users();
+    QSet<quint32> present;
+    present.reserve(static_cast<qsizetype>(users.size()));
+    for (const auto& user : users) {
+        present.insert(user.id);
+        // The local user has no per-user playback controls.
+        if (user.id == selfId || userAudioApplied_.contains(user.id)) continue;
+        userAudioApplied_.insert(user.id);
+
+        const QString name = QString::fromStdString(user.name);
+        const auto saved = settings_.userAudio.constFind(name);
+        if (saved == settings_.userAudio.constEnd()) continue;
+
+        userVolumes_.insert(user.id, saved->voiceVolume);
+        userScreenVolumes_.insert(user.id, saved->screenVolume);
+        if (saved->muted) userPlaybackMuted_.insert(user.id);
+        else userPlaybackMuted_.remove(user.id);
+
+        controller_->setUserVolume(user.id, static_cast<float>(saved->voiceVolume) / 100.0F);
+        controller_->setUserScreenVolume(user.id, static_cast<float>(saved->screenVolume) / 100.0F);
+        controller_->setUserMuted(user.id, saved->muted);
+    }
+    // Forget ids that left, so a reconnecting participant (new id, same
+    // nickname) gets the saved values again.
+    QSet<quint32> stale = userAudioApplied_ - present;
+    for (const quint32 id : stale) userAudioApplied_.remove(id);
+}
+
+void MainWindow::rememberUserAudio(const quint32 id) {
+    if (id == 0 || id == controller_->sessionId()) return;
+
+    QString name;
+    for (const auto& user : controller_->users()) {
+        if (user.id == id) {
+            name = QString::fromStdString(user.name);
+            break;
+        }
+    }
+    if (name.isEmpty()) return;
+
+    vibez::ui::UserAudioSettings audio;
+    audio.voiceVolume = userVolumes_.value(id, 100);
+    audio.screenVolume = userScreenVolumes_.value(id, 100);
+    audio.muted = userPlaybackMuted_.contains(id);
+    settings_.userAudio.insert(name, audio);
 }
 
 void MainWindow::onJoinSelectedChannel() {
@@ -530,17 +1121,52 @@ void MainWindow::sendChat() {
     chatInput_->clear();
 }
 
+void MainWindow::appendChat(const QString& author, const quint32 userId, const QString& text) {
+    if (!chatView_) return;
+    const QString when = QTime::currentTime().toString(QStringLiteral("HH:mm"));
+    const QString color = vibez::ui::theme::avatarColor(author).name();
+    const bool mine = userId != 0 && userId == controller_->sessionId();
+    const QString name = mine ? author + QStringLiteral(" (você)") : author;
+    const QString html = QStringLiteral(
+        "<div style=\"margin:0 0 7px 0;\">"
+        "<span style=\"color:#949ba4;font-size:11px;\">%1</span>&nbsp;"
+        "<span style=\"color:%2;font-weight:600;\">%3</span>&nbsp;"
+        "<span style=\"color:#dbdee1;\">%4</span>"
+        "</div>")
+        .arg(when, color, name.toHtmlEscaped(), text.toHtmlEscaped());
+    chatView_->appendHtml(html);
+}
+
+void MainWindow::setChatMode(const bool log) {
+    if (!chatStack_) return;
+    {
+        const QSignalBlocker chatBlocker(chatTabButton_);
+        const QSignalBlocker logBlocker(logTabButton_);
+        chatTabButton_->setChecked(!log);
+        logTabButton_->setChecked(log);
+    }
+    chatStack_->setCurrentWidget(log ? static_cast<QWidget*>(logView_) : static_cast<QWidget*>(chatView_));
+}
+
 void MainWindow::toggleMicrophone(const bool active) {
     muted_ = !active;
-    micButton_->setText(active ? QStringLiteral("Microfone ativo") : QStringLiteral("Microfone mudo"));
-    micButton_->setToolTip(active ? QStringLiteral("Clique para silenciar seu microfone.")
-                                  : QStringLiteral("Clique para ativar seu microfone."));
-    if (!controller_->isRunning()) return;
+    if (!controller_->isRunning()) {
+        refreshMicButton();
+        return;
+    }
     if (!controller_->setMuted(muted_)) {
         appendLog(QStringLiteral("Falha ao enviar o estado do microfone."));
+    } else if (pushToTalkEnabled_) {
+        // Push-to-talk keeps the engine muted until the key is held; the button
+        // only decides whether the user is allowed to transmit at all.
+        setPushToTalkHeld(false);
+        appendLog(muted_ ? QStringLiteral("Microfone desativado; push-to-talk ignorado.")
+                         : QStringLiteral("Push-to-talk ativo: segure %1 para falar.")
+                               .arg(settings_.pushToTalk.shortcut));
     } else {
         appendLog(muted_ ? QStringLiteral("Microfone silenciado.") : QStringLiteral("Microfone ativado."));
     }
+    refreshMicButton();
 }
 
 void MainWindow::toggleSharing(const bool sharing) {
@@ -598,6 +1224,13 @@ void MainWindow::toggleSharing(const bool sharing) {
         shareBitrateMbps_ = bitrate->currentData().toInt();
         shareSystemAudio_ = systemAudio->isChecked();
         controller_->setVideoBitrate(shareBitrateMbps_ * 1000000.0);
+        // Remember the per-share choices as the new defaults.
+        settings_.video.fps = shareFps_;
+        settings_.video.jpegQuality = shareJpegQuality_;
+        settings_.video.maxWidth = shareMaxWidth_;
+        settings_.video.bitrateMbps = shareBitrateMbps_;
+        settings_.audio.shareSystemAudio = shareSystemAudio_;
+        settings_.Save();
         shareEncodeScale_ = 1.0;
         shareFrameBytes_ = 0;
 
@@ -664,6 +1297,7 @@ void MainWindow::toggleSharing(const bool sharing) {
         forceKeyframe_ = false;
         appendLog(QStringLiteral("Compartilhamento encerrado."));
     }
+    refreshShareButtons();
 }
 
 void MainWindow::captureScreenFrame() {
@@ -729,21 +1363,149 @@ void MainWindow::captureScreenFrame() {
 }
 
 void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& jpeg) {
-    QPixmap pixmap;
-    if (!pixmap.loadFromData(jpeg, "JPG")) return;
-    screenViewerTitle_->setText(QStringLiteral("Tela de participante #%1").arg(senderId));
-    screenViewer_->setPixmap(pixmap.scaled(screenViewer_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    QImage image;
+    if (!image.loadFromData(jpeg, "JPG")) return;
+
+    // The header only changes when the sender changes; repainting the same text
+    // on every frame is wasted work at 60 fps.
+    if (stageBar_ && (!stageBar_->isVisible() || senderId != viewingUserId_)) {
+        QString name = QStringLiteral("Participante #%1").arg(senderId);
+        for (const auto& user : controller_->users()) {
+            if (user.id == senderId) {
+                name = QString::fromStdString(user.name);
+                break;
+            }
+        }
+        stageInfo_->setText(QStringLiteral("Assistindo à tela de %1").arg(name));
+        const auto saved = userScreenVolumes_.constFind(senderId);
+        {
+            const QSignalBlocker blocker(stageVolume_);
+            stageVolume_->setValue(saved != userScreenVolumes_.constEnd() ? saved.value() : 100);
+        }
+        stageVolumeLabel_->setText(QStringLiteral("%1%").arg(stageVolume_->value()));
+        stageBar_->setVisible(true);
+    }
+
+    viewingUserId_ = senderId;
+    // Keep the native image: ScreenStage scales while painting, so full screen
+    // and window resizes never resample an already-shrunk frame.
+    stageView_->setFrame(image);
+    pushStageFrame();
+    refreshStageButtons();
+}
+
+void MainWindow::setStageMode(const vibez::ui::ScreenStage::Mode mode, const bool remember) {
+    if (!stageView_) return;
+    stageView_->setMode(mode);
+    if (stageFullScreen_) stageFullScreen_->stage()->setMode(mode);
+    if (stagePip_) stagePip_->stage()->setMode(mode);
+    if (remember) {
+        const QString name = StageModeName(mode);
+        if (settings_.stage.mode != name) {
+            settings_.stage.mode = name;
+            settings_.Save();
+        }
+    }
+    refreshStageButtons();
+}
+
+void MainWindow::toggleStageFullScreen() {
+    if (!stageView_) return;
+    if (stageFullScreen_) {
+        // Toggling from the button closes; Esc/F11 inside the window also close.
+        stageFullScreen_->close();
+        return;
+    }
+    if (!stageView_->hasFrame()) {
+        appendLog(QStringLiteral("Nada está sendo transmitido no momento."));
+        return;
+    }
+
+    // PiP and full screen are mutually exclusive to avoid two copies of the
+    // same stream fighting for attention.
+    if (stagePip_) stagePip_->close();
+
+    auto* window = new vibez::ui::StageWindow(vibez::ui::StageWindow::Role::FullScreen, this);
+    stageFullScreen_ = window;
+    window->stage()->setMode(stageView_->mode());
+    window->stage()->setFrame(stageView_->frame());
+    connect(window, &vibez::ui::StageWindow::dismissed, this, [this, window] {
+        if (stageFullScreen_ == window) stageFullScreen_ = nullptr;
+        window->deleteLater();
+        refreshStageButtons();
+    });
+    window->present();
+    refreshStageButtons();
+}
+
+void MainWindow::toggleStagePip() {
+    if (!stageView_) return;
+    if (stagePip_) {
+        stagePip_->close();
+        return;
+    }
+    if (!stageView_->hasFrame()) {
+        appendLog(QStringLiteral("Nada está sendo transmitido no momento."));
+        return;
+    }
+    if (stageFullScreen_) stageFullScreen_->close();
+
+    auto* window = new vibez::ui::StageWindow(vibez::ui::StageWindow::Role::Pip, this);
+    stagePip_ = window;
+    window->stage()->setMode(stageView_->mode());
+    window->stage()->setFrame(stageView_->frame());
+    connect(window, &vibez::ui::StageWindow::dismissed, this, [this, window] {
+        if (stagePip_ == window) stagePip_ = nullptr;
+        window->deleteLater();
+        refreshStageButtons();
+    });
+    window->present();
+    refreshStageButtons();
+}
+
+void MainWindow::closeStageWindows() {
+    const auto closeWindow = [](vibez::ui::StageWindow*& member) {
+        if (!member) return;
+        vibez::ui::StageWindow* window = member;
+        member = nullptr;
+        // close() runs closeEvent synchronously, which emits dismissed; deleting
+        // later avoids destroying the widget from inside its own handler.
+        window->close();
+        window->deleteLater();
+    };
+    closeWindow(stageFullScreen_);
+    closeWindow(stagePip_);
+    refreshStageButtons();
+}
+
+void MainWindow::pushStageFrame() {
+    if (!stageView_ || !stageView_->hasFrame()) return;
+    const QImage& image = stageView_->frame();
+    if (stageFullScreen_) stageFullScreen_->stage()->setFrame(image);
+    if (stagePip_) stagePip_->stage()->setFrame(image);
+}
+
+void MainWindow::refreshStageButtons() {
+    if (!stageView_ || !stageFitButton_) return;
+    const auto mode = stageView_->mode();
+    stageFitButton_->setChecked(mode == vibez::ui::ScreenStage::Mode::Fit);
+    stageFillButton_->setChecked(mode == vibez::ui::ScreenStage::Mode::Fill);
+    stageActualButton_->setChecked(mode == vibez::ui::ScreenStage::Mode::Actual);
+
+    const bool hasFrame = stageView_->hasFrame();
+    stagePipButton_->setEnabled(hasFrame);
+    stageFullScreenButton_->setEnabled(hasFrame);
+    stagePipButton_->setChecked(stagePip_ != nullptr);
+    stageFullScreenButton_->setChecked(stageFullScreen_ != nullptr);
 }
 
 void MainWindow::requestKeyframeFromSelection() {
-    auto* item = userTable_->currentItem();
-    if (!item) {
+    const quint32 userId = memberList_ ? memberList_->selectedUserId() : 0U;
+    if (userId == 0) {
         appendLog(QStringLiteral("Selecione um participante para pedir um keyframe."));
         return;
     }
-    auto* idItem = userTable_->item(item->row(), 1);
-    const quint32 userId = idItem ? idItem->text().toUInt() : 0U;
-    if (userId == 0 || userId == controller_->sessionId()) {
+    if (userId == controller_->sessionId()) {
         appendLog(QStringLiteral("Selecione outro participante."));
         return;
     }
@@ -768,156 +1530,356 @@ void MainWindow::restartAudio() {
     updateAudioLabel();
 }
 
-void MainWindow::rebuildUserTable() {
-    userTable_->setRowCount(0);
-    userRows_.clear();
+void MainWindow::openSettings() {
+    vibez::ui::SettingsDialog dialog(settings_, controller_->isRunning(), this);
+    bool reconnect = false;
+    connect(&dialog, &vibez::ui::SettingsDialog::reconnectRequested, this, [&reconnect] { reconnect = true; });
+    if (dialog.exec() != QDialog::Accepted) return;
 
-    const auto& users = controller_->users();
-    qInfo("VibeZ: participantes %d", static_cast<int>(users.size()));
-    userTable_->setRowCount(static_cast<int>(users.size()));
-    for (int row = 0; row < static_cast<int>(users.size()); ++row) {
-        const auto& user = users[static_cast<std::size_t>(row)];
-        UserRow widgets;
-        widgets.name = new QTableWidgetItem;
-        widgets.id = new QTableWidgetItem;
-        widgets.channel = new QTableWidgetItem;
-        widgets.status = new QTableWidgetItem;
-        userTable_->setItem(row, 0, widgets.name);
-        userTable_->setItem(row, 1, widgets.id);
-        userTable_->setItem(row, 2, widgets.channel);
-        userTable_->setItem(row, 3, widgets.status);
+    const vibez::ui::AppSettings previous = settings_;
+    settings_ = dialog.settings();
+    settings_.windowGeometry = saveGeometry();
+    settings_.Save();
+    applySettings(previous);
 
-        widgets.level = new QProgressBar;
-        widgets.level->setRange(0, 100);
-        widgets.level->setValue(0);
-        widgets.level->setTextVisible(false);
-        widgets.level->setFixedHeight(10);
-        auto* levelHolder = new QWidget;
-        auto* levelLayout = new QHBoxLayout(levelHolder);
-        levelLayout->setContentsMargins(6, 10, 6, 10);
-        levelLayout->addWidget(widgets.level);
-        userTable_->setCellWidget(row, 4, levelHolder);
-
-        widgets.volume = new QSlider(Qt::Horizontal);
-        widgets.volume->setRange(0, 100);
-        widgets.volume->setValue(userVolumes_.value(user.id, 100));
-        widgets.volume->setToolTip(QStringLiteral("Volume de %1: %2%").arg(QString::fromStdString(user.name)).arg(widgets.volume->value()));
-        auto* volumeHolder = new QWidget;
-        auto* volumeLayout = new QHBoxLayout(volumeHolder);
-        volumeLayout->setContentsMargins(6, 6, 6, 6);
-        volumeLayout->addWidget(widgets.volume);
-        userTable_->setCellWidget(row, 5, volumeHolder);
-
-        widgets.screenVolume = new QSlider(Qt::Horizontal);
-        widgets.screenVolume->setRange(0, 150);
-        widgets.screenVolume->setValue(userScreenVolumes_.value(user.id, 100));
-        widgets.screenVolume->setEnabled(user.sharing);
-        widgets.screenVolume->setToolTip(QStringLiteral("Volume do som da tela de %1: %2%")
-                                             .arg(QString::fromStdString(user.name)).arg(widgets.screenVolume->value()));
-        auto* screenVolumeHolder = new QWidget;
-        auto* screenVolumeLayout = new QHBoxLayout(screenVolumeHolder);
-        screenVolumeLayout->setContentsMargins(6, 6, 6, 6);
-        screenVolumeLayout->addWidget(widgets.screenVolume);
-        userTable_->setCellWidget(row, 6, screenVolumeHolder);
-
-        widgets.mute = new QPushButton(QStringLiteral("Silenciar"));
-        widgets.mute->setCheckable(true);
-        widgets.mute->setChecked(userPlaybackMuted_.contains(user.id));
-        widgets.mute->setText(widgets.mute->isChecked() ? QStringLiteral("Ouvir") : QStringLiteral("Silenciar"));
-        auto* muteHolder = new QWidget;
-        auto* muteLayout = new QHBoxLayout(muteHolder);
-        muteLayout->setContentsMargins(6, 4, 6, 4);
-        muteLayout->addWidget(widgets.mute);
-        userTable_->setCellWidget(row, 7, muteHolder);
-
-        const quint32 userId = user.id;
-        QSlider* slider = widgets.volume;
-        connect(slider, &QSlider::valueChanged, this, [this, userId, slider](const int value) {
-            userVolumes_.insert(userId, value);
-            controller_->setUserVolume(userId, static_cast<float>(value) / 100.0F);
-            slider->setToolTip(QStringLiteral("Volume: %1%").arg(value));
-        });
-        QSlider* screenSlider = widgets.screenVolume;
-        connect(screenSlider, &QSlider::valueChanged, this, [this, userId, screenSlider](const int value) {
-            userScreenVolumes_.insert(userId, value);
-            controller_->setUserScreenVolume(userId, static_cast<float>(value) / 100.0F);
-            screenSlider->setToolTip(QStringLiteral("Volume da tela: %1%").arg(value));
-        });
-        QPushButton* mute = widgets.mute;
-        connect(mute, &QPushButton::toggled, this, [this, userId, mute](const bool muted) {
-            if (muted) userPlaybackMuted_.insert(userId);
-            else userPlaybackMuted_.remove(userId);
-            controller_->setUserMuted(userId, muted);
-            mute->setText(muted ? QStringLiteral("Ouvir") : QStringLiteral("Silenciar"));
-        });
-
-        userRows_.insert(user.id, widgets);
+    if (reconnect && controller_->isRunning()) {
+        appendLog(QStringLiteral("Reconectando para aplicar o novo apelido…"));
+        connectToServer();
     }
 }
 
-void MainWindow::updateUserRows() {
-    const auto& users = controller_->users();
-    bool needsRebuild = userRows_.size() != static_cast<int>(users.size());
-    if (!needsRebuild) {
-        for (const auto& user : users) {
-            if (!userRows_.contains(user.id)) {
-                needsRebuild = true;
+void MainWindow::applySettings(const vibez::ui::AppSettings& previous) {
+    Q_UNUSED(previous);
+
+    // The login page mirrors the saved preferences; CLI arguments still win
+    // once, because main() only overrides them when given explicitly.
+    hostEdit_->setText(settings_.identity.host);
+    portSpin_->setValue(settings_.identity.port);
+    nicknameEdit_->setText(settings_.identity.nickname);
+
+    controller_->setAudioDevices(settings_.audio.captureDeviceId, settings_.audio.playbackDeviceId);
+    controller_->setMicrophoneGain(settings_.audio.microphoneGain);
+    controller_->setMasterVolume(static_cast<float>(settings_.audio.masterVolume) / 100.0F);
+    if (controller_->isRunning()) {
+        QString error;
+        const bool applied = controller_->applyAudioDevices(settings_.audio.captureDeviceId,
+                                                            settings_.audio.playbackDeviceId, error);
+        if (!applied) {
+            appendLog(QStringLiteral("Não foi possível usar os dispositivos escolhidos: ") + error);
+        } else if (!error.isEmpty()) {
+            appendLog(QStringLiteral("Áudio com aviso: ") + error);
+        } else {
+            appendLog(QStringLiteral("Dispositivos de áudio atualizados: ") + audioDeviceSummary());
+        }
+    }
+
+    shareFps_ = settings_.video.fps;
+    shareJpegQuality_ = settings_.video.jpegQuality;
+    shareMaxWidth_ = settings_.video.maxWidth;
+    shareBitrateMbps_ = settings_.video.bitrateMbps;
+    shareSystemAudio_ = settings_.audio.shareSystemAudio;
+    controller_->setVideoBitrate(static_cast<double>(settings_.video.bitrateMbps) * 1000000.0);
+    if (shareTimer_->isActive()) shareTimer_->setInterval(std::max(1, 1000 / std::max(1, shareFps_)));
+
+    applyPushToTalkSettings();
+    updateAudioLabel();
+    refreshUserPanel();
+    refreshMemberList();
+    updateStatusBar();
+}
+
+void MainWindow::applyPushToTalkSettings() {
+    unregisterPushToTalkHotkey();
+    pushToTalkHeld_ = false;
+    pushToTalkEnabled_ = settings_.pushToTalk.enabled;
+
+    if (pushToTalkEnabled_ && !registerPushToTalkHotkey(settings_.pushToTalk.shortcut)) {
+        pushToTalkEnabled_ = false;
+        settings_.pushToTalk.enabled = false;
+        appendLog(QStringLiteral("O atalho de push-to-talk (%1) não pôde ser registrado; ele pode estar em uso por "
+                                 "outro aplicativo. Escolha outro em Configurações.")
+                      .arg(settings_.pushToTalk.shortcut));
+    }
+
+    if (controller_->isRunning()) controller_->setLocalMuted(pushToTalkEnabled_ || muted_);
+    refreshMicButton();
+}
+
+bool MainWindow::registerPushToTalkHotkey(const QString& sequence) {
+    if (sequence.isEmpty()) return false;
+    const QKeySequence parsed(sequence, QKeySequence::PortableText);
+    if (parsed.isEmpty()) return false;
+
+    const QKeyCombination combination = parsed[0];
+    const Qt::KeyboardModifiers modifiers = combination.keyboardModifiers();
+    if (modifiers == Qt::NoModifier) return false;
+
+    UINT winModifiers = MOD_NOREPEAT;
+    if (modifiers & Qt::ControlModifier) winModifiers |= MOD_CONTROL;
+    if (modifiers & Qt::AltModifier) winModifiers |= MOD_ALT;
+    if (modifiers & Qt::ShiftModifier) winModifiers |= MOD_SHIFT;
+    if (modifiers & Qt::MetaModifier) winModifiers |= MOD_WIN;
+
+    const int key = combination.key();
+    int virtualKey = 0;
+    if (key >= Qt::Key_A && key <= Qt::Key_Z) virtualKey = 'A' + (key - Qt::Key_A);
+    else if (key >= Qt::Key_0 && key <= Qt::Key_9) virtualKey = '0' + (key - Qt::Key_0);
+    else if (key >= Qt::Key_F1 && key <= Qt::Key_F24) virtualKey = VK_F1 + (key - Qt::Key_F1);
+    else if (key == Qt::Key_Space) virtualKey = VK_SPACE;
+    else if (key == Qt::Key_Tab) virtualKey = VK_TAB;
+    else if (key == Qt::Key_Insert) virtualKey = VK_INSERT;
+    else if (key == Qt::Key_Home) virtualKey = VK_HOME;
+    else if (key == Qt::Key_End) virtualKey = VK_END;
+    else if (key == Qt::Key_PageUp) virtualKey = VK_PRIOR;
+    else if (key == Qt::Key_PageDown) virtualKey = VK_NEXT;
+    else return false;
+
+    // Registered for the window so WM_HOTKEY reaches nativeEvent: messages with
+    // a NULL window are posted to the thread queue and Qt does not route them to
+    // nativeEvent.
+    if (!RegisterHotKey(reinterpret_cast<HWND>(winId()), kPushToTalkHotkeyId, winModifiers,
+                        static_cast<UINT>(virtualKey))) return false;
+    pushToTalkVirtualKey_ = virtualKey;
+    return true;
+}
+
+void MainWindow::unregisterPushToTalkHotkey() {
+    if (pushToTalkVirtualKey_ == 0) return;
+    UnregisterHotKey(reinterpret_cast<HWND>(winId()), kPushToTalkHotkeyId);
+    pushToTalkVirtualKey_ = 0;
+}
+
+void MainWindow::setPushToTalkHeld(const bool held) {
+    if (held == pushToTalkHeld_) return;
+    pushToTalkHeld_ = held;
+    if (held) pushToTalkTimer_->start();
+    if (pushToTalkEnabled_ && controller_->isRunning()) {
+        // The microphone button is a hard mute: while it is off push-to-talk
+        // does not transmit, matching what the server was told.
+        controller_->setLocalMuted(!(held && !muted_));
+    }
+    refreshMicButton();
+}
+
+void MainWindow::refreshMicButton() {
+    if (!micButton_) return;
+    syncTray();
+    const bool enabled = !muted_;
+    {
+        const QSignalBlocker blocker(micButton_);
+        micButton_->setChecked(enabled);
+    }
+
+    if (!enabled) {
+        micButton_->setIcon(vibez::ui::icons::icon(vibez::ui::icons::Glyph::MicOff,
+                                                   QColor(vibez::ui::theme::kRed), 16));
+        micButton_->setToolTip(QStringLiteral("Microfone desativado — clique para voltar a transmitir."));
+        return;
+    }
+    if (pushToTalkEnabled_) {
+        const bool transmitting = pushToTalkHeld_;
+        micButton_->setIcon(vibez::ui::icons::icon(transmitting ? vibez::ui::icons::Glyph::Broadcast
+                                                                : vibez::ui::icons::Glyph::Mic,
+                                                   QColor(transmitting ? vibez::ui::theme::kGreen
+                                                                       : vibez::ui::theme::kMuted),
+                                                   16));
+        micButton_->setToolTip(QStringLiteral("Push-to-talk: segure %1 para falar.")
+                                   .arg(settings_.pushToTalk.shortcut));
+        return;
+    }
+    micButton_->setIcon(vibez::ui::icons::icon(vibez::ui::icons::Glyph::Mic,
+                                               QColor(vibez::ui::theme::kGreen), 16));
+    micButton_->setToolTip(QStringLiteral("Microfone ativo — clique para silenciar."));
+}
+
+void MainWindow::refreshDeafenButton() {
+    if (!deafenButton_) return;
+    {
+        const QSignalBlocker blocker(deafenButton_);
+        deafenButton_->setChecked(deafened_);
+    }
+    deafenButton_->setIcon(vibez::ui::icons::icon(
+        deafened_ ? vibez::ui::icons::Glyph::HeadphonesOff : vibez::ui::icons::Glyph::Headphones,
+        QColor(deafened_ ? vibez::ui::theme::kRed : vibez::ui::theme::kMuted), 16));
+    deafenButton_->setToolTip(deafened_
+                                  ? QStringLiteral("Áudio silenciado — clique (ou Ctrl+Shift+D) para ouvir de novo.")
+                                  : QStringLiteral("Ensurdecer (Ctrl+Shift+D)"));
+    syncTray();
+}
+
+void MainWindow::toggleDeafen(const bool deafened) {
+    if (deafened == deafened_) return;
+    deafened_ = deafened;
+
+    if (deafened) {
+        // Deafening implies muting the microphone, as in Discord: if the
+        // microphone was live, remember it so undeafening restores it.
+        deafenMutedMic_ = !muted_;
+        if (deafenMutedMic_) toggleMicrophone(false);
+    } else if (deafenMutedMic_) {
+        deafenMutedMic_ = false;
+        toggleMicrophone(true);
+    }
+
+    controller_->setDeafened(deafened_);
+    refreshDeafenButton();
+    appendLog(deafened_ ? QStringLiteral("Áudio silenciado (ensurdecido).")
+                        : QStringLiteral("Áudio reativado."));
+}
+
+void MainWindow::registerGlobalHotkeys() {
+    const UINT modifiers = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+    const HWND window = reinterpret_cast<HWND>(winId());
+    if (RegisterHotKey(window, kToggleMuteHotkeyId, modifiers, 'M')) {
+        qInfo("VibeZ: atalho global Ctrl+Shift+M registrado.");
+    } else {
+        qWarning("VibeZ: Ctrl+Shift+M indisponivel; o atalho de mudo nao sera registrado.");
+    }
+    if (RegisterHotKey(window, kToggleDeafenHotkeyId, modifiers, 'D')) {
+        qInfo("VibeZ: atalho global Ctrl+Shift+D registrado.");
+    } else {
+        qWarning("VibeZ: Ctrl+Shift+D indisponivel; o atalho de ensurdecer nao sera registrado.");
+    }
+}
+
+void MainWindow::unregisterGlobalHotkeys() {
+    const HWND window = reinterpret_cast<HWND>(winId());
+    UnregisterHotKey(window, kToggleMuteHotkeyId);
+    UnregisterHotKey(window, kToggleDeafenHotkeyId);
+}
+
+void MainWindow::refreshShareButtons() {
+    if (!shareButton_) return;
+    {
+        const QSignalBlocker blocker(shareButton_);
+        shareButton_->setChecked(sharing_);
+    }
+    shareButton_->setIcon(vibez::ui::icons::icon(vibez::ui::icons::Glyph::Monitor,
+                                                 QColor(sharing_ ? vibez::ui::theme::kGreen
+                                                                 : vibez::ui::theme::kMutedDim),
+                                                 16));
+    shareButton_->setToolTip(sharing_ ? QStringLiteral("Parar de compartilhar a tela")
+                                      : QStringLiteral("Compartilhar a tela com o canal"));
+}
+
+void MainWindow::refreshUserPanel() {
+    if (!userName_ || !userAvatar_ || !userTag_) return;
+    QString nickname = settings_.identity.nickname;
+    const quint32 selfId = controller_->sessionId();
+    if (selfId != 0) {
+        // The nickname that matters is the one the server knows about, which may
+        // come from the command line instead of the saved settings.
+        for (const auto& user : controller_->users()) {
+            if (user.id == selfId) {
+                nickname = QString::fromStdString(user.name);
                 break;
             }
         }
     }
-    if (needsRebuild) rebuildUserTable();
-
-    const bool selfPresent = controller_->sessionId() != 0;
-    for (int row = 0; row < static_cast<int>(users.size()); ++row) {
-        const auto& user = users[static_cast<std::size_t>(row)];
-        const auto it = userRows_.constFind(user.id);
-        if (it == userRows_.constEnd()) continue;
-        const UserRow& widgets = it.value();
-
-        QString name = QString::fromStdString(user.name);
-        if (selfPresent && user.id == controller_->sessionId()) name += QStringLiteral(" (você)");
-        widgets.name->setText(name);
-        widgets.id->setText(QStringLiteral("#%1").arg(user.id));
-        widgets.channel->setText(channelName(user.channel));
-
-        QString status = QStringLiteral("—");
-        QColor color(0xd0, 0xd4, 0xdc);
-        if (user.muted && user.sharing) {
-            status = QStringLiteral("Mudo, compartilhando %1×%2").arg(user.shareWidth).arg(user.shareHeight);
-            color = QColor(0x3f, 0x9d, 0x74);
-        } else if (user.muted) {
-            status = QStringLiteral("Mudo");
-            color = QColor(0x8a, 0x92, 0xa2);
-        } else if (user.sharing) {
-            status = QStringLiteral("Compartilhando %1×%2").arg(user.shareWidth).arg(user.shareHeight);
-            color = QColor(0x3f, 0x9d, 0x74);
-        }
-        widgets.status->setText(status);
-        widgets.status->setForeground(QBrush(color));
-
-        // The screen-audio slider only makes sense while this participant is
-        // actually sharing their computer sound.
-        const bool canControlScreen = user.sharing && user.id != controller_->sessionId();
-        widgets.screenVolume->setEnabled(canControlScreen);
-        widgets.screenVolume->setToolTip(canControlScreen
-            ? QStringLiteral("Volume do som da tela de %1: %2%")
-                  .arg(QString::fromStdString(user.name))
-                  .arg(widgets.screenVolume->value())
-            : QStringLiteral("Disponível quando %1 compartilhar o som da tela.")
-                  .arg(QString::fromStdString(user.name)));
-    }
-
-    if (controller_->sessionId() != 0) {
-        const auto it = std::find_if(users.begin(), users.end(), [this](const auto& user) {
-            return user.id == controller_->sessionId();
-        });
-        currentChannel_->setText(QStringLiteral("Canal atual: ") +
-                                 (it != users.end() ? channelName(it->channel) : QStringLiteral("—")));
+    if (nickname.isEmpty()) nickname = QStringLiteral("Convidado");
+    userName_->setText(nickname);
+    userAvatar_->setPixmap(vibez::ui::icons::avatar(nickname, 32));
+    if (selfId != 0) {
+        userTag_->setText(QStringLiteral("#%1").arg(selfId));
     } else {
-        currentChannel_->setText(QStringLiteral("Canal atual: —"));
+        userTag_->setText(QStringLiteral("Desconectado"));
     }
+    refreshMicButton();
 }
+
+QString MainWindow::audioDeviceSummary() const {
+    const QString microphone = settings_.audio.captureDeviceId.isEmpty()
+        ? QStringLiteral("padrão do Windows")
+        : settings_.audio.captureDeviceName;
+    const QString output = settings_.audio.playbackDeviceId.isEmpty()
+        ? QStringLiteral("padrão do Windows")
+        : settings_.audio.playbackDeviceName;
+    return QStringLiteral("Mic: %1 • Saída: %2").arg(microphone, output);
+}
+
+bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result) {
+    if (eventType == QByteArrayLiteral("windows_generic_MSG") && message) {
+        const auto* msg = static_cast<const MSG*>(message);
+        if (msg->message == WM_HOTKEY) {
+            const int id = static_cast<int>(msg->wParam);
+            if (id == kPushToTalkHotkeyId) {
+                setPushToTalkHeld(true);
+                if (result) *result = 0;
+                return true;
+            }
+            if (id == kToggleMuteHotkeyId) {
+                // Deafen keeps the microphone muted; the button still lets the
+                // user decide what happens when they undeafen.
+                toggleMicrophone(muted_);
+                if (result) *result = 0;
+                return true;
+            }
+            if (id == kToggleDeafenHotkeyId) {
+                toggleDeafen(!deafened_);
+                if (result) *result = 0;
+                return true;
+            }
+        }
+    }
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+
+void MainWindow::refreshMemberList() {
+    if (!memberList_) return;
+
+    const auto& users = controller_->users();
+    const quint32 selfId = controller_->sessionId();
+    std::vector<MemberView> members;
+    members.reserve(users.size());
+    for (const auto& user : users) {
+        MemberView view;
+        view.id = user.id;
+        view.name = QString::fromStdString(user.name);
+        view.channel = channelName(user.channel);
+        view.isSelf = selfId != 0 && user.id == selfId;
+        view.muted = user.muted;
+        view.sharing = user.sharing;
+        view.screenEnabled = user.sharing && !view.isSelf;
+        view.mutedForMe = userPlaybackMuted_.contains(user.id);
+        view.volume = userVolumes_.value(user.id, 100);
+        view.screenVolume = userScreenVolumes_.value(user.id, 100);
+        view.level = controller_->userLevel(user.id);
+        members.push_back(view);
+    }
+
+    memberList_->setMembers(members);
+    if (memberCount_) memberCount_->setText(QString::number(members.size()));
+
+    QString activeChannel = QStringLiteral("Sem canal");
+    if (selfId != 0) {
+        const auto self = std::find_if(users.begin(), users.end(),
+                                       [selfId](const auto& user) { return user.id == selfId; });
+        if (self != users.end() && self->channel != 0) activeChannel = channelName(self->channel);
+    }
+    if (currentChannel_) currentChannel_->setText(activeChannel);
+    if (headerChannel_) headerChannel_->setText(activeChannel == QStringLiteral("Sem canal")
+                                                    ? QStringLiteral("Nenhum canal")
+                                                    : QStringLiteral("# ") + activeChannel);
+    if (chatInput_) {
+        chatInput_->setPlaceholderText(activeChannel == QStringLiteral("Sem canal")
+                                           ? QStringLiteral("Entre em um canal para conversar")
+                                           : QStringLiteral("Conversar em #%1").arg(activeChannel));
+    }
+    if (railBadge_) {
+        railBadge_->setText(members.empty() ? QString() : QString::number(members.size()));
+        railBadge_->setVisible(!members.empty());
+    }
+
+    if (voiceStatus_) {
+        voiceStatus_->setText(controller_->isRunning() ? QStringLiteral("Voz conectada")
+                                                       : QStringLiteral("Não conectado à voz"));
+    }
+
+    refreshShareButtons();
+    refreshUserPanel();
+    updateStatusBar();
+}
+
 
 void MainWindow::updateLevels() {
     if (!controller_->isRunning()) {
@@ -925,9 +1887,11 @@ void MainWindow::updateLevels() {
         return;
     }
     localLevel_->setValue(std::clamp(static_cast<int>(controller_->localLevel() * 100.0F), 0, 100));
-    for (auto it = userRows_.constBegin(); it != userRows_.constEnd(); ++it) {
-        it.value().level->setValue(std::clamp(static_cast<int>(controller_->userLevel(it.key()) * 100.0F), 0, 100));
-    }
+
+    QHash<quint32, float> levels;
+    for (const auto& user : controller_->users()) levels.insert(user.id, controller_->userLevel(user.id));
+    if (memberList_) memberList_->setLevels(levels);
+
     updateStatusBar();
 }
 
@@ -937,28 +1901,55 @@ void MainWindow::updateAudioLabel() {
         connectAudio_->setText(QString());
         return;
     }
-    if (controller_->audioRunning()) {
+    const bool playing = controller_->playbackRunning();
+    const bool recording = controller_->microphoneRunning();
+    if (playing && recording) {
         const QString text = QStringLiteral("Áudio: ativo (48 kHz mono, Opus)");
         audioLabel_->setText(text);
         connectAudio_->setText(text);
         lastAudioError_.clear();
+        return;
+    }
+
+    QString text;
+    if (playing && !recording) {
+        // The important case this UI must make obvious: the other side is
+        // audible, but nobody hears you.
+        text = QStringLiteral("Ouvindo, mas o microfone falhou: ") + controller_->microphoneError();
+    } else if (!playing && recording) {
+        text = QStringLiteral("Microfone ativo, mas a saída de áudio falhou: ") + controller_->audioError();
     } else {
-        const QString error = controller_->audioError();
-        const QString text = QStringLiteral("Áudio indisponível: ") + error;
-        audioLabel_->setText(text);
-        connectAudio_->setText(text);
-        if (!error.isEmpty() && error != lastAudioError_) {
-            lastAudioError_ = error;
-            appendLog(QStringLiteral("Áudio indisponível: ") + error);
-        }
+        text = QStringLiteral("Áudio indisponível: ") + controller_->audioError();
+    }
+    audioLabel_->setText(text);
+    connectAudio_->setText(text);
+    if (text != lastAudioError_) {
+        lastAudioError_ = text;
+        appendLog(text);
     }
 }
 
 void MainWindow::updateStatusBar() {
-    QString message = StateText(controller_->state());
-    if (controller_->sessionId() != 0) message += QStringLiteral("   •   você é #%1").arg(controller_->sessionId());
-    if (controller_->isRunning()) message += QStringLiteral("   •   pacotes recebidos: %1").arg(controller_->receivedPackets());
-    statusBar()->showMessage(message);
+    if (!statusPill_) return;
+    const ConnectionState state = controller_->state();
+    statusPill_->setText(StateText(state));
+    const char* pillState = "bad";
+    if (state == ConnectionState::Connected) pillState = "ok";
+    else if (state == ConnectionState::Connecting || state == ConnectionState::Reconnecting) pillState = "warn";
+    if (statusPill_->property("state").toString() != QLatin1String(pillState)) {
+        statusPill_->setProperty("state", QString::fromLatin1(pillState));
+        statusPill_->style()->unpolish(statusPill_);
+        statusPill_->style()->polish(statusPill_);
+        statusPill_->update();
+    }
+
+    QString details = StateText(state);
+    if (controller_->sessionId() != 0) details += QStringLiteral(" • você é #%1").arg(controller_->sessionId());
+    if (controller_->isRunning()) {
+        details += QStringLiteral(" • ") + audioDeviceSummary();
+        details += QStringLiteral(" • pacotes recebidos: %1").arg(controller_->receivedPackets());
+    }
+    statusPill_->setToolTip(details);
 }
 
 void MainWindow::showConnectPage() {
@@ -969,22 +1960,43 @@ void MainWindow::showConnectPage() {
     {
         const QSignalBlocker blocker(micButton_);
         micButton_->setChecked(true);
-        micButton_->setText(QStringLiteral("Microfone ativo"));
         muted_ = false;
     }
+    // Leaving the call clears the local audio controls: deafen is a call-level
+    // state, not a preference.
+    deafened_ = false;
+    deafenMutedMic_ = false;
+    controller_->setDeafened(false);
+    refreshMicButton();
+    refreshDeafenButton();
     {
         const QSignalBlocker blocker(shareButton_);
         shareButton_->setChecked(false);
         sharing_ = false;
     }
+    refreshShareButtons();
     if (shareTimer_) shareTimer_->stop();
     sharedScreen_ = nullptr;
     forceKeyframe_ = false;
+
+    // A new connection starts a new presence baseline: the first snapshot must
+    // not be announced as a wave of "someone joined" notifications.
+    presencePrimed_ = false;
+    reconnectNotified_ = false;
+    knownUsers_.clear();
+    syncTray();
 }
 
 void MainWindow::showRoomPage() {
     pages_->setCurrentWidget(roomPage_);
     inRoom_ = true;
+    presencePrimed_ = false;
+    knownUsers_.clear();
+    refreshMicButton();
+    refreshShareButtons();
+    refreshUserPanel();
+    refreshMemberList();
+    setChatMode(false);
 }
 
 void MainWindow::clearRoom() {
@@ -992,15 +2004,28 @@ void MainWindow::clearRoom() {
     sharedScreen_ = nullptr;
     forceKeyframe_ = false;
     channelList_->clear();
-    userTable_->setRowCount(0);
-    userRows_.clear();
+    memberList_->setMembers({});
+    memberCount_->setText(QStringLiteral("0"));
     chatView_->clear();
     chatInput_->clear();
-    currentChannel_->setText(QStringLiteral("Canal atual: —"));
+    currentChannel_->setText(QStringLiteral("Sem canal"));
+    headerChannel_->setText(QStringLiteral("Nenhum canal"));
+    voiceStatus_->setText(QStringLiteral("Não conectado à voz"));
     localLevel_->setValue(0);
-    screenViewerTitle_->setText(QStringLiteral("Compartilhamento de tela"));
-    screenViewer_->setPixmap({});
-    screenViewer_->setText(QStringLiteral("Nenhuma tela sendo recebida."));
+    viewingUserId_ = 0;
+    stageBar_->setVisible(false);
+    stageInfo_->setText(QStringLiteral("Nenhuma transmissão"));
+    stageVolume_->setValue(100);
+    stageVolumeLabel_->setText(QStringLiteral("100%"));
+    closeStageWindows();
+    stageView_->clearFrame(QStringLiteral("Nenhuma tela sendo recebida.\n"
+                                          "Escolha \"Compartilhar\" para transmitir a sua."));
+    stageView_->resetZoom();
+    // Keep the saved presentation (and do not touch the preference) — there is
+    // simply nothing to show until the next stream.
+    setStageMode(StageModeFromName(settings_.stage.mode), false);
+    userAudioApplied_.clear();
+    setChatMode(false);
 }
 
 void MainWindow::appendLog(const QString& message) {
@@ -1014,7 +2039,108 @@ QString MainWindow::channelName(const quint32 channelId) const {
     return QStringLiteral("#%1").arg(channelId);
 }
 
-void MainWindow::closeEvent(QCloseEvent* event) {
+void MainWindow::setupTray() {
+    tray_ = new vibez::ui::TrayController(this);
+    if (!tray_->isAvailable()) {
+        // No notification area: hiding the window would strand the user, so the
+        // original "close quits" behaviour is kept.
+        delete tray_;
+        tray_ = nullptr;
+        qWarning("VibeZ: bandeja do Windows indisponivel; fechar encerra o cliente.");
+        return;
+    }
+
+    connect(tray_, &vibez::ui::TrayController::openRequested, this, &MainWindow::restoreFromTray);
+    connect(tray_, &vibez::ui::TrayController::quitRequested, this, &MainWindow::quitApplication);
+    connect(tray_, &vibez::ui::TrayController::muteToggled, this, [this](const bool muted) {
+        toggleMicrophone(!muted);
+    });
+    connect(tray_, &vibez::ui::TrayController::deafenToggled, this, &MainWindow::toggleDeafen);
+    connect(tray_, &vibez::ui::TrayController::closeToTrayToggled, this, [this](const bool enabled) {
+        settings_.tray.closeToTray = enabled;
+        settings_.Save();
+    });
+    tray_->setCloseToTray(settings_.tray.closeToTray);
+    tray_->show();
+    syncTray();
+}
+
+void MainWindow::syncTray() {
+    if (!tray_) return;
+
+    QString nickname = settings_.identity.nickname;
+    const quint32 selfId = controller_->sessionId();
+    if (selfId != 0) {
+        for (const auto& user : controller_->users()) {
+            if (user.id == selfId) {
+                nickname = QString::fromStdString(user.name);
+                break;
+            }
+        }
+    }
+    tray_->setIdentity(nickname, controller_->isRunning());
+    tray_->setMuted(muted_);
+    tray_->setDeafened(deafened_);
+}
+
+void MainWindow::restoreFromTray() {
+    if (isMinimized()) {
+        showNormal();
+    } else {
+        show();
+    }
+    raise();
+    activateWindow();
+}
+
+bool MainWindow::windowInForeground() const {
+    return isVisible() && !isMinimized() && isActiveWindow();
+}
+
+void MainWindow::notifyIfAway(const QString& title, const QString& body) {
+    if (!tray_ || windowInForeground()) return;
+    qInfo("VibeZ: notificacao: %s - %s", qPrintable(title), qPrintable(body));
+    tray_->notify(title, body);
+}
+
+void MainWindow::quitApplication() {
+    if (quitting_) return;
+    quitting_ = true;
+    settings_.windowGeometry = saveGeometry();
+    settings_.Save();
+    unregisterPushToTalkHotkey();
+    unregisterGlobalHotkeys();
     controller_->stop();
+    if (tray_) tray_->hide();
+    close();
+    // close() stops the event loop only while a window is visible; quitting from
+    // the tray must work even when the window is hidden.
+    QCoreApplication::quit();
+}
+
+void MainWindow::closeEvent(QCloseEvent* event) {
+    settings_.windowGeometry = saveGeometry();
+    settings_.Save();
+
+    if (!quitting_ && tray_ && inRoom_ && settings_.tray.closeToTray) {
+        // Closing while in a call hides the window instead of ending the
+        // session; the tray menu keeps "Sair" as the real exit.
+        event->ignore();
+        hide();
+        if (!trayHintShown_) {
+            trayHintShown_ = true;
+            tray_->notify(QStringLiteral("VibeZ continua rodando"),
+                          QStringLiteral("A chamada segue ativa. Clique no ícone da bandeja para voltar."));
+        }
+        return;
+    }
+
+    if (!quitting_) {
+        quitting_ = true;
+        unregisterPushToTalkHotkey();
+        unregisterGlobalHotkeys();
+        controller_->stop();
+        if (tray_) tray_->hide();
+    }
     QMainWindow::closeEvent(event);
 }

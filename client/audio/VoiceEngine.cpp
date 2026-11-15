@@ -53,6 +53,10 @@ struct VoiceEngine::Impl {
     std::atomic_bool running{};
     std::atomic_bool stopping{};
     std::atomic_bool microphoneMuted{};
+    std::atomic_bool deafened{};
+    std::atomic_bool captureRunning{};
+    std::atomic_bool playbackRunning{};
+    std::atomic<float> microphoneGain{1.0F};
     std::atomic_bool systemAudioEnabled{};
     std::atomic<float> localLevel{};
     std::atomic<std::uint64_t> receivedPackets{};
@@ -67,6 +71,8 @@ struct VoiceEngine::Impl {
     std::unordered_map<std::uint64_t, std::shared_ptr<UserRuntime>> users;
     mutable std::mutex errorMutex;
     std::string lastError;
+    std::string microphoneError;
+    std::string playbackError;
 
     static std::uint64_t Key(const std::uint32_t userId, const bool systemAudio) {
         return (static_cast<std::uint64_t>(userId) << 1) | (systemAudio ? 1U : 0U);
@@ -77,22 +83,53 @@ struct VoiceEngine::Impl {
         lastError = std::move(text);
     }
 
+    void SetMicrophoneError(std::string text) {
+        std::lock_guard lock(errorMutex);
+        microphoneError = std::move(text);
+    }
+
+    void SetPlaybackError(std::string text) {
+        std::lock_guard lock(errorMutex);
+        playbackError = std::move(text);
+    }
+
+    [[nodiscard]] std::string ReadMicrophoneError() const {
+        std::lock_guard lock(errorMutex);
+        return microphoneError;
+    }
+
+    [[nodiscard]] std::string ReadPlaybackError() const {
+        std::lock_guard lock(errorMutex);
+        return playbackError;
+    }
+
     void QueueOutgoing(const std::span<const std::int16_t> frame, const std::uint64_t timestamp,
                        const bool systemAudio) {
         if (stopping.load()) return;
         if (systemAudio) {
             if (!systemAudioEnabled.load()) return;
         } else {
-            if (microphoneMuted.load()) {
+            if (microphoneMuted.load() || !captureRunning.load()) {
                 localLevel.store(0.0F);
                 return;
             }
-            localLevel.store(RmsLevel(frame));
         }
         CapturedFrame captured;
         captured.samples.assign(frame.begin(), frame.end());
         captured.timestamp = timestamp;
         captured.systemAudio = systemAudio;
+        // Gain is applied here, once, so the level meter shows what is actually
+        // encoded and sent.
+        if (!systemAudio) {
+            const float gain = microphoneGain.load();
+            if (gain != 1.0F) {
+                for (auto& sample : captured.samples) {
+                    const float scaled = static_cast<float>(sample) * gain;
+                    sample = static_cast<std::int16_t>(std::clamp(scaled, -32768.0F, 32767.0F));
+                }
+            }
+            localLevel.store(RmsLevel(captured.samples));
+        }
         (void)encodeQueue.TryPush(std::move(captured));
     }
 
@@ -101,6 +138,8 @@ struct VoiceEngine::Impl {
         capture.Stop();
         loopback.Stop();
         playback.Stop();
+        captureRunning.store(false);
+        playbackRunning.store(false);
         encodeQueue.Close();
         if (encodeThread.joinable()) encodeThread.join();
         if (decodeThread.joinable()) decodeThread.join();
@@ -196,6 +235,8 @@ bool VoiceEngine::Start(const AudioConfig& config, SendCallback send, std::strin
     impl_->receivedPackets.store(0);
     impl_->receivedSystemPackets.store(0);
     impl_->SetError({});
+    impl_->SetMicrophoneError({});
+    impl_->SetPlaybackError({});
     {
         std::lock_guard lock(impl_->sendMutex);
         impl_->send = std::move(send);
@@ -215,28 +256,70 @@ bool VoiceEngine::Start(const AudioConfig& config, SendCallback send, std::strin
     impl_->StartEncodeThread();
     impl_->StartDecodeThread();
 
-    const auto playbackError = [&](const std::string& message) {
-        error = message;
-        impl_->SetError(message);
-        impl_->CloseWorkers();
-        return false;
+    // Playback and capture are opened independently. A machine without a
+    // working microphone must still hear the others, and a broken output must
+    // not silence the user: only losing both makes the engine fail.
+    const auto startPlayback = [&]() {
+        std::string playbackError;
+        if (!impl_->playback.Start(config.playbackDeviceId, [this](const std::span<std::int16_t> samples) {
+                impl_->mixer.Mix(samples);
+                // Mixing first keeps every jitter buffer draining at the normal
+                // rate; deafen only discards the result.
+                if (impl_->deafened.load()) std::fill(samples.begin(), samples.end(), std::int16_t{0});
+            }, playbackError)) {
+            impl_->playbackRunning.store(false);
+            impl_->SetPlaybackError(playbackError.empty() ? "falha ao abrir a saída de áudio" : playbackError);
+            return false;
+        }
+        impl_->playbackRunning.store(true);
+        impl_->SetPlaybackError({});
+        return true;
+    };
+    const auto startCapture = [&]() {
+        std::string captureError;
+        if (!impl_->capture.Start(config.captureDeviceId, [this](const std::span<const std::int16_t> frame, const std::uint64_t timestamp) {
+                impl_->QueueOutgoing(frame, timestamp, false);
+            }, captureError)) {
+            impl_->captureRunning.store(false);
+            impl_->SetMicrophoneError(captureError.empty() ? "falha ao abrir o microfone" : captureError);
+            return false;
+        }
+        impl_->captureRunning.store(true);
+        impl_->SetMicrophoneError({});
+        return true;
     };
 
-    if (!impl_->playback.Start(config.playbackDeviceId, [this](const std::span<std::int16_t> samples) {
-            impl_->mixer.Mix(samples);
-        }, error)) {
-        return playbackError(error);
+    const bool playbackOk = startPlayback();
+    const bool captureOk = startCapture();
+
+    if (!playbackOk && !captureOk) {
+        error = "Nenhum dispositivo de áudio disponível. Saída: " + impl_->ReadPlaybackError() +
+                " Microfone: " + impl_->ReadMicrophoneError();
+        impl_->SetError(error);
+        impl_->CloseWorkers();
+        return false;
     }
 
-    if (!impl_->capture.Start(config.captureDeviceId, [this](const std::span<const std::int16_t> frame, const std::uint64_t timestamp) {
-            impl_->QueueOutgoing(frame, timestamp, false);
-        }, error)) {
-        return playbackError(error);
+    // Sharing the computer sound is optional; a failure here never stops the
+    // call, it only leaves the screen share silent.
+    if (config.systemAudioEnabled) {
+        std::string systemError;
+        if (!impl_->loopback.Start(config.playbackDeviceId, [this](const std::span<const std::int16_t> frame, const std::uint64_t timestamp) {
+                impl_->QueueOutgoing(frame, timestamp, true);
+            }, systemError, CaptureSource::SystemLoopback)) {
+            impl_->systemAudioEnabled.store(false);
+            impl_->SetError(systemError.empty() ? "falha ao capturar o som do computador" : systemError);
+        } else {
+            impl_->systemAudioEnabled.store(true);
+        }
     }
 
-    if (config.systemAudioEnabled && !SetSystemAudioEnabled(true, error)) return playbackError(error);
-
+    // A degraded engine still returns true; the caller inspects
+    // MicrophoneRunning()/PlaybackRunning() and the matching error strings.
     error.clear();
+    if (!captureOk) error = impl_->ReadMicrophoneError();
+    else if (!playbackOk) error = impl_->ReadPlaybackError();
+    if (!captureOk || !playbackOk) impl_->SetError(error);
     return true;
 }
 
@@ -248,18 +331,43 @@ bool VoiceEngine::Restart(std::string& error) {
     }
     AudioConfig config = impl_->config;
     config.microphoneMuted = impl_->microphoneMuted.load();
-    const bool systemAudio = impl_->systemAudioEnabled.load();
-    Stop();
-    if (!Start(config, std::move(callback), error)) return false;
-    if (systemAudio && !SetSystemAudioEnabled(true, error)) return false;
-    error.clear();
-    return true;
+    // Keep the user's choice: the engine used to drop the loopback on restart.
+    config.systemAudioEnabled = impl_->systemAudioEnabled.load();
+    impl_->CloseWorkers();
+    return Start(config, std::move(callback), error);
+}
+
+bool VoiceEngine::SetDevices(const std::wstring& captureDeviceId, const std::wstring& playbackDeviceId,
+                             std::string& error) {
+    impl_->config.captureDeviceId = captureDeviceId;
+    impl_->config.playbackDeviceId = playbackDeviceId;
+    return Restart(error);
 }
 
 void VoiceEngine::Stop() { impl_->CloseWorkers(); }
 bool VoiceEngine::IsRunning() const noexcept { return impl_->running.load(); }
+bool VoiceEngine::MicrophoneRunning() const noexcept { return impl_->captureRunning.load(); }
+bool VoiceEngine::PlaybackRunning() const noexcept { return impl_->playbackRunning.load(); }
+std::string VoiceEngine::MicrophoneError() const { return impl_->ReadMicrophoneError(); }
+std::string VoiceEngine::PlaybackError() const { return impl_->ReadPlaybackError(); }
+
+void VoiceEngine::SetMicrophoneGain(const float gain) {
+    impl_->microphoneGain.store(std::clamp(gain, 0.0F, 4.0F));
+}
+
+float VoiceEngine::MicrophoneGain() const noexcept { return impl_->microphoneGain.load(); }
+
+void VoiceEngine::SetMasterVolume(const float volume) {
+    impl_->config.masterVolume = std::clamp(volume, 0.0F, 1.0F);
+    impl_->mixer.SetMasterVolume(impl_->config.masterVolume);
+}
 void VoiceEngine::SetMicrophoneMuted(const bool muted) { impl_->microphoneMuted.store(muted); if (muted) impl_->localLevel.store(0.0F); }
+
 bool VoiceEngine::IsMicrophoneMuted() const noexcept { return impl_->microphoneMuted.load(); }
+
+void VoiceEngine::SetDeafened(const bool deafened) { impl_->deafened.store(deafened); }
+
+bool VoiceEngine::IsDeafened() const noexcept { return impl_->deafened.load(); }
 
 bool VoiceEngine::SetSystemAudioEnabled(const bool enabled, std::string& error) {
     if (enabled == impl_->systemAudioEnabled.load()) {
@@ -276,7 +384,7 @@ bool VoiceEngine::SetSystemAudioEnabled(const bool enabled, std::string& error) 
         error = "Audio engine is not running";
         return false;
     }
-    if (!impl_->loopback.Start(L"", [this](const std::span<const std::int16_t> frame, const std::uint64_t timestamp) {
+    if (!impl_->loopback.Start(impl_->config.playbackDeviceId, [this](const std::span<const std::int16_t> frame, const std::uint64_t timestamp) {
             impl_->QueueOutgoing(frame, timestamp, true);
         }, error, CaptureSource::SystemLoopback)) {
         return false;
