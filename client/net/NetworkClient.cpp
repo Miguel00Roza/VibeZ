@@ -1,6 +1,7 @@
 #include "client/net/NetworkClient.hpp"
 
 #include "client/net/EventQueue.hpp"
+#include "common/ReconnectPolicy.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -28,10 +29,11 @@ constexpr int kUdpSocketBufferBytes = 4 * 1024 * 1024;
 constexpr std::size_t kMaxDatagramsPerDrain = 256;
 constexpr auto kKeepaliveInterval = std::chrono::seconds(5);
 
-NetworkEvent MakeStateEvent(const ConnectionState value) {
+NetworkEvent MakeStateEvent(const ConnectionState value, const std::uint32_t attempt = 0) {
     NetworkEvent event;
     event.type = NetworkEvent::Type::StateChanged;
     event.state = value;
+    event.attempt = attempt;
     return event;
 }
 
@@ -82,9 +84,9 @@ struct NetworkClient::Impl {
 
     ~Impl() { Stop(); }
 
-    void EmitState(const ConnectionState value) {
+    void EmitState(const ConnectionState value, const std::uint32_t attempt = 0) {
         state.store(value);
-        events.Push(MakeStateEvent(value));
+        events.Push(MakeStateEvent(value, attempt));
     }
 
     void EmitError(const std::string& text, const std::uint32_t requestId = 0) {
@@ -359,6 +361,20 @@ struct NetworkClient::Impl {
         events.Push(std::move(event));
     }
 
+    void HandleTyping(const ControlMessage& message) {
+        protocol::Reader reader(message.payload);
+        NetworkEvent event;
+        event.type = NetworkEvent::Type::Typing;
+        event.requestId = message.requestId;
+        // A malformed typing tick is dropped without an error: it is cosmetic
+        // and would only add noise to the log.
+        if (!reader.U32(event.sessionId) || !reader.String(event.senderName, 32) ||
+            reader.Remaining() != 0) {
+            return;
+        }
+        events.Push(std::move(event));
+    }
+
     void HandleControl(const ControlMessage& message) {
         switch (message.type) {
         case ControlType::HelloAccepted: HandleHelloAccepted(message); break;
@@ -367,6 +383,7 @@ struct NetworkClient::Impl {
         case ControlType::PresenceSnapshot: HandlePresence(message); break;
         case ControlType::RequestKeyframe: HandleKeyframeRequest(message); break;
         case ControlType::ChatMessage: HandleChatMessage(message); break;
+        case ControlType::Typing: HandleTyping(message); break;
         default: break;
         }
     }
@@ -466,19 +483,21 @@ struct NetworkClient::Impl {
     }
 
     void Run() {
-        int backoff = kInitialBackoffMs;
+        ReconnectPolicy policy(kInitialBackoffMs, kMaxBackoffMs);
         while (!stopping.load()) {
             if (!CreateSockets()) {
                 if (!config.autoReconnect) {
                     EmitState(ConnectionState::Disconnected);
                     break;
                 }
-                EmitState(ConnectionState::Reconnecting);
-                SleepWhileRunning(backoff);
-                backoff = (std::min)(backoff * 2, kMaxBackoffMs);
+                // Advance first so the event carries the attempt it is about to
+                // make ("Reconectando… (2)") instead of the previous one.
+                const int delay = policy.NextDelayMs();
+                EmitState(ConnectionState::Reconnecting, static_cast<std::uint32_t>(policy.attempts()));
+                SleepWhileRunning(delay);
                 continue;
             }
-            backoff = kInitialBackoffMs;
+            policy.Reset();
             EmitState(ConnectionState::Connected);
             const bool disconnectedUnexpectedly = ReceiveLoop();
             CloseSockets();
@@ -489,9 +508,9 @@ struct NetworkClient::Impl {
                 EmitState(ConnectionState::Disconnected);
                 break;
             }
-            EmitState(ConnectionState::Reconnecting);
-            SleepWhileRunning(backoff);
-            backoff = (std::min)(backoff * 2, kMaxBackoffMs);
+            const int delay = policy.NextDelayMs();
+            EmitState(ConnectionState::Reconnecting, static_cast<std::uint32_t>(policy.attempts()));
+            SleepWhileRunning(delay);
         }
         CloseSockets();
         running.store(false);
@@ -608,6 +627,11 @@ bool NetworkClient::SendChat(const std::string_view text) {
     protocol::Writer writer;
     if (!writer.String(std::string(text), 1000)) return false;
     return SendControl(ControlType::ChatMessage, writer.Data());
+}
+
+bool NetworkClient::SendTyping() {
+    // Empty payload: the server already knows who is sending and where.
+    return SendControl(ControlType::Typing, {});
 }
 
 void NetworkClient::SetAudioSink(MediaSink sink) {

@@ -3,13 +3,13 @@
 ; Build it with installer\build-installer.ps1, which stages a clean Release
 ; deployment in out\deploy\client and passes the version in:
 ;
-;   ISCC.exe /DAppVersion=0.2.0 installer\VibeZ.iss
+;   ISCC.exe /DAppVersion=0.3.0 installer\VibeZ.iss
 ;
 ; Only the GUI client is packaged. The server is a separate, independent
 ; product and must never be shipped inside the player's installer.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef DeployDir
   #define DeployDir "..\out\deploy\client"

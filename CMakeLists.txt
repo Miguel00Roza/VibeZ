@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(VibeZ VERSION 0.2.0 LANGUAGES CXX)
+project(VibeZ VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,6 +72,12 @@ add_library(vibez_ui
     client/ui/SettingsStore.hpp
     client/ui/SettingsDialog.cpp
     client/ui/SettingsDialog.hpp
+    client/ui/ChatHistoryStore.cpp
+    client/ui/ChatHistoryStore.hpp
+    client/ui/ChatRender.cpp
+    client/ui/ChatRender.hpp
+    client/ui/ChatInput.cpp
+    client/ui/ChatInput.hpp
 )
 target_include_directories(vibez_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(vibez_ui PUBLIC vibez_client_core Qt6::Widgets)
@@ -201,6 +207,38 @@ if(BUILD_TESTING)
     target_link_libraries(vibez_server_config_tests PRIVATE vibez_server_config)
     target_compile_options(vibez_server_config_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
     add_test(NAME vibez_server_config_tests COMMAND vibez_server_config_tests)
+
+    # Backoff curve shared by the reconnect loop and the audio watchdog.
+    add_executable(vibez_reconnect_policy_tests tests/ReconnectPolicyTests.cpp common/ReconnectPolicy.hpp)
+    target_include_directories(vibez_reconnect_policy_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(vibez_reconnect_policy_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
+    add_test(NAME vibez_reconnect_policy_tests COMMAND vibez_reconnect_policy_tests)
+
+    # Local chat history (JSON Lines store) and the rendering rules: escaping,
+    # mention highlighting and the five-minute grouping window.
+    add_executable(vibez_chat_tests
+        tests/ChatTests.cpp
+        client/ui/ChatHistoryStore.cpp
+        client/ui/ChatHistoryStore.hpp
+        client/ui/ChatRender.cpp
+        client/ui/ChatRender.hpp
+    )
+    target_include_directories(vibez_chat_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_chat_tests PRIVATE Qt6::Core)
+    target_compile_options(vibez_chat_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_chat_tests COMMAND vibez_chat_tests)
+
+    # The composer: Enter sends, Shift+Enter breaks the line, height caps at
+    # three lines. Offscreen widget, no real keyboard.
+    add_executable(vibez_chat_input_tests
+        tests/ChatInputTests.cpp
+        client/ui/ChatInput.cpp
+        client/ui/ChatInput.hpp
+    )
+    target_include_directories(vibez_chat_input_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_chat_input_tests PRIVATE Qt6::Widgets)
+    target_compile_options(vibez_chat_input_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+    add_test(NAME vibez_chat_input_tests COMMAND vibez_chat_input_tests)
 
     add_executable(vibez_settings_tests tests/SettingsTests.cpp client/ui/SettingsStore.cpp client/ui/SettingsStore.hpp)
     target_include_directories(vibez_settings_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

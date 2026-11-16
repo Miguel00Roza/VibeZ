@@ -22,7 +22,7 @@
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("VibeZ"));
-    QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QApplication::setApplicationVersion(QStringLiteral("0.3.0"));
     QApplication::setOrganizationName(QStringLiteral("VibeZ"));
 
 #ifdef _WIN32

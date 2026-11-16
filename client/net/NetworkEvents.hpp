@@ -24,12 +24,14 @@ struct UserInfo {
 };
 
 struct NetworkEvent {
-    enum class Type { StateChanged, HelloAccepted, ChannelsUpdated, PresenceUpdated, Error, KeyframeRequest, ChatMessage };
+    enum class Type { StateChanged, HelloAccepted, ChannelsUpdated, PresenceUpdated, Error, KeyframeRequest, ChatMessage, Typing };
     Type type{};
     ConnectionState state{ConnectionState::Disconnected};
     std::uint32_t sessionId{};
     std::uint32_t channelId{};
     std::uint32_t requestId{};
+    // 1-based retry counter on Reconnecting state changes; 0 otherwise.
+    std::uint32_t attempt{};
     std::string text;
     std::string senderName;
     std::vector<ChannelInfo> channels;

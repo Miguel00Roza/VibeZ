@@ -257,6 +257,16 @@ struct Server::Impl {
             BroadcastChannel(session.channel, ControlType::ChatMessage, payload.Data());
             break;
         }
+        case ControlType::Typing: {
+            // Fire-and-forget and deliberately silent: a typing tick is not
+            // worth an error round-trip, and an old client simply ignores it.
+            if (reader.Remaining() != 0 || session.channel == 0) return;
+            protocol::Writer payload;
+            payload.U32(session.id);
+            payload.String(session.name, 32);
+            BroadcastChannel(session.channel, ControlType::Typing, payload.Data());
+            break;
+        }
         default: SendError(session, message.requestId, "Message not permitted"); break;
         }
     }

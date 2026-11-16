@@ -302,6 +302,14 @@ int main() {
                        event.senderName == "Alice" && event.text == "Hello from Alice";
             }, 3000);
             CHECK_MSG(chat.has_value(), "Channel chat message did not arrive at Bob");
+
+            // Typing is ephemeral, carries the author and never needs a reply.
+            CHECK(alice.SendTyping());
+            const auto typing = WaitFor(bob, [&](const NetworkEvent& event) {
+                return event.type == NetworkEvent::Type::Typing && event.sessionId == aliceId &&
+                       event.senderName == "Alice";
+            }, 3000);
+            CHECK_MSG(typing.has_value(), "Typing tick did not arrive at Bob");
         }
     }
 

@@ -100,6 +100,11 @@ QString styleSheet() {
         QWidget#stage { background: #1e1f22; }
         QWidget#headerBar { background: #313338; border-bottom: 1px solid #26282d; }
         QWidget#stageBar { background: #232428; border-top: 1px solid #26282d; }
+        QLabel#reconnectBanner {
+            background: #3d3115; color: #f0b232;
+            border-bottom: 1px solid #26282d;
+            font-size: 12px; font-weight: 600;
+        }
         QWidget#chatPanel { background: #313338; }
         QWidget#composer { background: #313338; }
         QWidget#voicePanel {
@@ -158,6 +163,10 @@ QString styleSheet() {
         QLineEdit#composerInput {
             background: #383a40; border: 0; border-radius: 8px; padding: 11px 14px;
         }
+        QPlainTextEdit#composerInput {
+            background: #383a40; border: 0; border-radius: 8px;
+            padding: 8px 12px; font-size: 14px;
+        }
         QComboBox::drop-down { border: 0; width: 22px; }
         QComboBox QAbstractItemView {
             background: #111214; border: 0; selection-background-color: #5865f2;
@@ -188,6 +197,9 @@ QString styleSheet() {
         }
         QPushButton#ghostButton:hover { background: #393c41; color: #f2f3f5; }
         QPushButton#ghostButton:checked { background: #404249; color: #f2f3f5; }
+        QPushButton#ghostButton[unread="true"] {
+            background: #5865f2; color: #ffffff; font-weight: 700;
+        }
 
         QPushButton#iconButton {
             background: transparent; padding: 6px; border-radius: 4px;
@@ -246,6 +258,9 @@ QString styleSheet() {
         }
         QPlainTextEdit#chatView { font-size: 14px; }
         QPlainTextEdit#chatView:focus, QPlainTextEdit#logView:focus { border: 0; }
+        QLabel#typingIndicator {
+            color: #b5bac1; font-size: 11px; padding: 0 16px 2px 16px;
+        }
 
         QHeaderView::section {
             background: #2b2d31; color: #949ba4; border: 0;

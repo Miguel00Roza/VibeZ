@@ -380,6 +380,7 @@ bool ClientSession::RequestKeyframe(const std::uint32_t targetSessionId) {
 }
 
 bool ClientSession::SendChat(const std::string& text) { return impl_->network.SendChat(text); }
+bool ClientSession::SendTyping() { return impl_->network.SendTyping(); }
 
 void ClientSession::SetVideoFrameCallback(VideoFrameCallback callback) {
     std::lock_guard lock(impl_->videoMutex);

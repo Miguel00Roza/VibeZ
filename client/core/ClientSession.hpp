@@ -88,6 +88,7 @@ public:
     void SetVideoBitrate(double bitrateBps) noexcept;
     bool RequestKeyframe(std::uint32_t targetSessionId);
     bool SendChat(const std::string& text);
+    bool SendTyping();
     using VideoFrameCallback = std::function<void(const VideoFrame&)>;
     void SetVideoFrameCallback(VideoFrameCallback callback);
 

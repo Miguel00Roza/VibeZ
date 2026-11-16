@@ -1,6 +1,7 @@
 #pragma once
 
 #include "client/core/ClientSession.hpp"
+#include "common/ReconnectPolicy.hpp"
 
 #include <QObject>
 #include <QByteArray>
@@ -43,6 +44,7 @@ public:
     void setVideoBitrate(double bitrateBps);
     bool requestKeyframe(quint32 targetId);
     bool sendChat(const QString& text);
+    bool sendTyping();
     void setUserVolume(quint32 userId, float volume);
     void setUserMuted(quint32 userId, bool muted);
     void setUserScreenVolume(quint32 userId, float volume);
@@ -57,6 +59,8 @@ public:
 
     [[nodiscard]] vibez::client::ConnectionState state() const;
     [[nodiscard]] quint32 sessionId() const;
+    // 1-based count of the current reconnect attempt (0 when connected).
+    [[nodiscard]] quint32 reconnectAttempt() const;
     [[nodiscard]] const std::vector<vibez::client::ChannelInfo>& channels() const;
     [[nodiscard]] const std::vector<vibez::client::UserInfo>& users() const;
     [[nodiscard]] bool audioRunning() const;
@@ -76,17 +80,42 @@ signals:
     void channelsChanged();
     void usersChanged();
     void errorRaised(const QString& message);
+    // The audio watchdog restarted the WASAPI streams after a device vanished.
+    // `message` carries the reason; an empty message means it fully recovered.
+    void audioRecovered();
+    void audioRecoveryFailed(const QString& message);
+    // The default Windows endpoint changed mid-call and the engine followed it.
+    void audioDevicesSwitched();
     void keyframeRequested(quint32 requesterId);
     void videoFrameReceived(quint32 senderId, const QByteArray& jpeg);
     void chatMessageReceived(quint32 senderId, const QString& senderName, const QString& text);
+    // Someone in the current channel started typing. Cosmetic and ephemeral:
+    // the UI keeps it visible for a few seconds and then forgets it.
+    void typingReceived(quint32 senderId, const QString& senderName);
     void audioStateChanged();
 
 private slots:
     void pollEvents();
 
 private:
+    // Audio watchdog: restarts the WASAPI streams when a device disappears or
+    // the user plugs in a new default endpoint mid-call. Both paths are
+    // rate-limited by the same ReconnectPolicy.
+    void checkAudioHealth();
+    void pollDefaultAudioDevices();
+
     std::unique_ptr<vibez::client::ClientSession> session_;
     QTimer pollTimer_;
+    QTimer audioWatchdog_;
+    qint64 audioDownSinceMs_{};
+    qint64 nextAudioRetryMs_{};
+    vibez::ReconnectPolicy audioRetryPolicy_{1000, 15000, 4};
+    bool audioWasHealthy_{};
+    bool audioRecovering_{};
+    bool deviceBaselineSet_{};
+    QString defaultCaptureId_;
+    QString defaultPlaybackId_;
+    quint32 reconnectAttempt_{};
     std::uint32_t sessionId_{};
     std::vector<vibez::client::ChannelInfo> channels_;
     std::vector<vibez::client::UserInfo> users_;

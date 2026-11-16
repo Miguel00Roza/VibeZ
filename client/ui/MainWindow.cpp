@@ -1,5 +1,7 @@
 #include "client/ui/MainWindow.hpp"
 
+#include "client/ui/ChatInput.hpp"
+#include "client/ui/ChatRender.hpp"
 #include "client/ui/Icons.hpp"
 #include "client/ui/MemberList.hpp"
 #include "client/ui/PresenceDiff.hpp"
@@ -23,6 +25,7 @@
 #include <QBrush>
 #include <QCloseEvent>
 #include <QDebug>
+#include <QDateTime>
 #include <QFormLayout>
 #include <QFrame>
 #include <QDialog>
@@ -175,6 +178,26 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     connect(controller_, &SessionController::chatMessageReceived, this,
             [this](const quint32 senderId, const QString& senderName, const QString& text) {
         appendChat(senderName, senderId, text);
+    });
+    connect(controller_, &SessionController::typingReceived, this, &MainWindow::onTypingReceived);
+    typingTimer_ = new QTimer(this);
+    typingTimer_->setInterval(1000);
+    connect(typingTimer_, &QTimer::timeout, this, &MainWindow::refreshTypingIndicator);
+    // The watchdog only speaks up when it actually changed something, so these
+    // lines do not spam the log on a healthy call.
+    connect(controller_, &SessionController::audioRecovered, this, [this] {
+        appendLog(QStringLiteral("Áudio recuperado automaticamente."));
+        notifyIfAway(QStringLiteral("Áudio recuperado"),
+                     QStringLiteral("O microfone e a saída de som voltaram."));
+    });
+    connect(controller_, &SessionController::audioRecoveryFailed, this, [this](const QString& message) {
+        appendLog(message);
+        notifyIfAway(QStringLiteral("Problema no áudio"), message);
+    });
+    connect(controller_, &SessionController::audioDevicesSwitched, this, [this] {
+        appendLog(QStringLiteral("Dispositivo de áudio padrão mudou; o áudio foi movido para ele."));
+        notifyIfAway(QStringLiteral("Dispositivo de áudio"),
+                     QStringLiteral("O VibeZ passou a usar o novo dispositivo padrão do Windows."));
     });
 
     auto* levelTimer = new QTimer(this);
@@ -347,7 +370,7 @@ QWidget* MainWindow::buildRoomPage() {
     connect(channelList_, &QListWidget::itemClicked, this, [this](QListWidgetItem*) { onJoinSelectedChannel(); });
     connect(newChannelButton_, &QPushButton::clicked, this, &MainWindow::onCreateChannel);
     connect(newChannelEdit_, &QLineEdit::returnPressed, this, &MainWindow::onCreateChannel);
-    connect(chatInput_, &QLineEdit::returnPressed, this, &MainWindow::sendChat);
+    connect(chatInput_, &vibez::ui::ChatInput::submitted, this, &MainWindow::sendChat);
 
     // MemberList owns the per-user controls; MainWindow only keeps the session
     // state in sync so a rebuilt list still shows the chosen values.
@@ -647,6 +670,16 @@ QWidget* MainWindow::buildContent() {
     headerLayout->addWidget(restartAudioButton_);
     layout->addWidget(header);
 
+    // Reconnect banner: a full-width strip above the stage so a dropped
+    // connection is impossible to miss without hiding the call behind a modal.
+    reconnectBanner_ = new QLabel;
+    reconnectBanner_->setObjectName(QStringLiteral("reconnectBanner"));
+    reconnectBanner_->setAttribute(Qt::WA_StyledBackground, true);
+    reconnectBanner_->setAlignment(Qt::AlignCenter);
+    reconnectBanner_->setFixedHeight(30);
+    reconnectBanner_->setVisible(false);
+    layout->addWidget(reconnectBanner_);
+
     auto* stage = new QWidget;
     stage->setObjectName(QStringLiteral("stage"));
     stage->setAttribute(Qt::WA_StyledBackground, true);
@@ -768,6 +801,20 @@ QWidget* MainWindow::buildContent() {
     chatView_->setReadOnly(true);
     chatView_->setMaximumBlockCount(500);
     chatView_->setPlaceholderText(QStringLiteral("As mensagens deste canal aparecem aqui."));
+    chatView_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(chatView_, &QWidget::customContextMenuRequested, this, [this](const QPoint& position) {
+        QMenu menu(chatView_);
+        auto* clear = menu.addAction(QStringLiteral("Limpar conversa deste canal"));
+        clear->setEnabled(chatHistoryChannel_ != 0 && !chatEntries_.isEmpty());
+        connect(clear, &QAction::triggered, this, [this] {
+            if (chatHistoryChannel_ == 0) return;
+            chatStore_.clear(chatServerKey(), chatHistoryChannel_);
+            chatEntries_.clear();
+            chatView_->clear();
+            appendLog(QStringLiteral("Histórico local deste canal apagado."));
+        });
+        menu.exec(chatView_->mapToGlobal(position));
+    });
     logView_ = new QPlainTextEdit;
     logView_->setObjectName(QStringLiteral("logView"));
     logView_->setReadOnly(true);
@@ -781,16 +828,30 @@ QWidget* MainWindow::buildContent() {
     paddingLayout->addWidget(chatStack_);
     chatLayout->addWidget(padding, 1);
 
+    typingStatus_ = new QLabel;
+    typingStatus_->setObjectName(QStringLiteral("typingIndicator"));
+    typingStatus_->setVisible(false);
+    chatLayout->addWidget(typingStatus_);
+
     auto* composer = new QWidget;
     composer->setObjectName(QStringLiteral("composer"));
     composer->setAttribute(Qt::WA_StyledBackground, true);
     auto* composerLayout = new QHBoxLayout(composer);
     composerLayout->setContentsMargins(16, 4, 16, 12);
     composerLayout->setSpacing(8);
-    chatInput_ = new QLineEdit;
-    chatInput_->setObjectName(QStringLiteral("composerInput"));
+    chatInput_ = new vibez::ui::ChatInput;
     chatInput_->setPlaceholderText(QStringLiteral("Conversar em #canal"));
-    chatInput_->setMaxLength(1000);
+    chatInput_->setToolTip(QStringLiteral("Enter envia • Shift+Enter quebra a linha"));
+    // One tick every two seconds is enough for the other side to see "digitando"
+    // continuously without flooding the control channel.
+    connect(chatInput_, &QPlainTextEdit::textChanged, this, [this] {
+        if (!controller_->isRunning()) return;
+        if (chatInput_->toPlainText().trimmed().isEmpty()) return;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - lastTypingSentMs_ < 2000) return;
+        lastTypingSentMs_ = now;
+        controller_->sendTyping();
+    });
     auto* sendButton = new QPushButton;
     sendButton->setObjectName(QStringLiteral("primaryButton"));
     sendButton->setIcon(vibez::ui::icons::icon(vibez::ui::icons::Glyph::Send, QColor(QStringLiteral("#ffffff")), 16));
@@ -867,6 +928,14 @@ void MainWindow::connectToServer() {
         return;
     }
 
+    // Every server has its own local chat log, keyed by host:port.
+    serverKey_ = QStringLiteral("%1:%2").arg(host, QString::number(portSpin_->value()));
+    chatHistoryChannel_ = 0;
+    chatEntries_.clear();
+    unreadChat_ = 0;
+    updateChatBadge();
+    if (chatView_) chatView_->clear();
+
     appendLog(QStringLiteral("Conectando a %1:%2 como %3…").arg(host).arg(portSpin_->value()).arg(nickname));
     if (!controller_->audioRunning()) {
         appendLog(QStringLiteral("Áudio indisponível: ") + controller_->audioError());
@@ -901,6 +970,7 @@ void MainWindow::onConnectionStateChanged() {
     switch (state) {
     case ConnectionState::Disconnected:
         connectStatus_->setText(QStringLiteral("Desconectado."));
+        if (reconnectBanner_) reconnectBanner_->setVisible(false);
         if (restartAudioButton_) restartAudioButton_->setEnabled(false);
         if (inRoom_) {
             notifyIfAway(QStringLiteral("Desconectado"),
@@ -913,24 +983,35 @@ void MainWindow::onConnectionStateChanged() {
         break;
     case ConnectionState::Connecting:
         connectStatus_->setText(QStringLiteral("Conectando…"));
+        if (reconnectBanner_) reconnectBanner_->setVisible(false);
         break;
     case ConnectionState::Connected:
         connectStatus_->setText(QStringLiteral("Conectado."));
         reconnectNotified_ = false;
+        if (reconnectBanner_) reconnectBanner_->setVisible(false);
         if (restartAudioButton_) restartAudioButton_->setEnabled(true);
         if (!inRoom_) {
             showRoomPage();
             appendLog(QStringLiteral("Conectado ao servidor."));
         }
         break;
-    case ConnectionState::Reconnecting:
+    case ConnectionState::Reconnecting: {
+        const quint32 attempt = controller_->reconnectAttempt();
         connectStatus_->setText(QStringLiteral("Conexão perdida; reconectando…"));
+        if (reconnectBanner_) {
+            reconnectBanner_->setText(
+                attempt > 1 ? QStringLiteral("Sem conexão com o servidor — nova tentativa em instantes… (tentativa %1)")
+                                  .arg(attempt)
+                            : QStringLiteral("Sem conexão com o servidor — reconectando…"));
+            reconnectBanner_->setVisible(true);
+        }
         if (inRoom_) appendLog(QStringLiteral("Conexão perdida; tentando reconectar…"));
         if (!reconnectNotified_) {
             reconnectNotified_ = true;
             notifyIfAway(QStringLiteral("Conexão perdida"), QStringLiteral("Tentando reconectar…"));
         }
         break;
+    }
     }
     syncTray();
     updateStatusBar();
@@ -946,10 +1027,47 @@ void MainWindow::onSessionChanged() {
         const quint32 channelId = autoJoinChannel_;
         autoJoinChannel_ = 0;
         if (controller_->joinChannel(channelId)) {
+            currentChannelId_ = channelId;
             appendLog(QStringLiteral("Entrando no canal %1…").arg(channelName(channelId)));
         }
     }
+    if (controller_->sessionId() != 0) {
+        if (sessionSeen_) resyncAfterReconnect();
+        else sessionSeen_ = true;
+    }
     updateStatusBar();
+}
+
+// Called on every HelloAccepted, including the one that follows a dropped
+// connection. The server assigns a new session id and keeps no channel or
+// sharing state, so the client republishes what the user had chosen.
+void MainWindow::resyncAfterReconnect() {
+    if (muted_) controller_->setMuted(true);
+
+    if (sharing_ && shareWidth_ > 0 && shareHeight_ > 0) {
+        QString ignored;
+        if (shareSystemAudio_) controller_->setSystemAudioEnabled(true, ignored);
+        if (controller_->setSharing(true, shareWidth_, shareHeight_)) {
+            forceKeyframe_ = true;
+            appendLog(QStringLiteral("Compartilhamento retomado após reconectar."));
+        } else {
+            appendLog(QStringLiteral("Não foi possível retomar o compartilhamento após reconectar."));
+        }
+    }
+
+    if (currentChannelId_ != 0) {
+        const quint32 selfId = controller_->sessionId();
+        bool alreadyThere = false;
+        for (const auto& user : controller_->users()) {
+            if (user.id == selfId) {
+                alreadyThere = user.channel == currentChannelId_;
+                break;
+            }
+        }
+        if (!alreadyThere && controller_->joinChannel(currentChannelId_)) {
+            appendLog(QStringLiteral("Reentrando no canal %1…").arg(channelName(currentChannelId_)));
+        }
+    }
 }
 
 void MainWindow::onChannelsChanged() {
@@ -1001,6 +1119,18 @@ void MainWindow::onUsersChanged() {
 
     knownUsers_ = vibez::ui::IndexPresence(snapshot);
     presencePrimed_ = true;
+
+    // Remember the channel chosen by the user so a reconnect can put them back
+    // in it. A zero channel only means "not joined yet" (the server forgets the
+    // channel on every new session), so it must not erase the intent.
+    if (selfId != 0) {
+        for (const auto& user : users) {
+            if (user.id == selfId && user.channel != 0) {
+                currentChannelId_ = user.channel;
+                break;
+            }
+        }
+    }
 
     // The stream we are watching may have ended; clear the stage instead of
     // leaving a frozen last frame behind (and close the extra windows).
@@ -1088,6 +1218,7 @@ void MainWindow::onJoinSelectedChannel() {
     if (!controller_->joinChannel(channelId)) {
         appendLog(QStringLiteral("Não foi possível entrar no canal."));
     } else {
+        currentChannelId_ = channelId;
         appendLog(QStringLiteral("Entrando no canal %1…").arg(channelName(channelId)));
     }
 }
@@ -1108,7 +1239,7 @@ void MainWindow::onCreateChannel() {
 }
 
 void MainWindow::sendChat() {
-    const QString text = chatInput_->text().trimmed();
+    const QString text = chatInput_->toPlainText().trimmed();
     if (text.isEmpty()) return;
     if (text.toUtf8().size() > 1000) {
         appendLog(QStringLiteral("A mensagem do chat pode ter no máximo 1000 bytes."));
@@ -1118,23 +1249,43 @@ void MainWindow::sendChat() {
         appendLog(QStringLiteral("Não foi possível enviar a mensagem."));
         return;
     }
+
+    // The server echoes the message back with the session id; appendChat() is
+    // what renders and stores it. That keeps ordering identical to the remote
+    // view and avoids duplicating a message the echo already carries.
     chatInput_->clear();
 }
 
 void MainWindow::appendChat(const QString& author, const quint32 userId, const QString& text) {
     if (!chatView_) return;
-    const QString when = QTime::currentTime().toString(QStringLiteral("HH:mm"));
-    const QString color = vibez::ui::theme::avatarColor(author).name();
+
     const bool mine = userId != 0 && userId == controller_->sessionId();
-    const QString name = mine ? author + QStringLiteral(" (você)") : author;
-    const QString html = QStringLiteral(
-        "<div style=\"margin:0 0 7px 0;\">"
-        "<span style=\"color:#949ba4;font-size:11px;\">%1</span>&nbsp;"
-        "<span style=\"color:%2;font-weight:600;\">%3</span>&nbsp;"
-        "<span style=\"color:#dbdee1;\">%4</span>"
-        "</div>")
-        .arg(when, color, name.toHtmlEscaped(), text.toHtmlEscaped());
-    chatView_->appendHtml(html);
+    const QString nickname = nicknameEdit_->text().trimmed();
+    vibez::ui::ChatEntry entry;
+    entry.timestamp = QDateTime::currentDateTime();
+    entry.author = author;
+    entry.self = mine;
+    entry.text = text;
+
+    const bool grouped = !chatEntries_.isEmpty() && vibez::ui::ShouldGroup(chatEntries_.constLast(), entry);
+    chatEntries_.push_back(entry);
+    if (chatEntries_.size() > 400) chatEntries_.remove(0, chatEntries_.size() - 400);
+
+    chatView_->appendHtml(
+        vibez::ui::ChatMessageHtml(entry, vibez::ui::theme::avatarColor(author).name(), nickname, grouped));
+    chatView_->verticalScrollBar()->setValue(chatView_->verticalScrollBar()->maximum());
+    chatStore_.append(chatServerKey(), chatHistoryChannel_, entry);
+
+    // A mention is the only message that can interrupt the user; plain chatter
+    // just raises the counter on the Chat tab.
+    const bool mention = !mine && vibez::ui::Mentions(text, nickname);
+    if (mention) {
+        notifyIfAway(QStringLiteral("%1 mencionou você").arg(author), text);
+    }
+    if (chatStack_->currentWidget() != chatView_ || !windowInForeground()) {
+        ++unreadChat_;
+        updateChatBadge();
+    }
 }
 
 void MainWindow::setChatMode(const bool log) {
@@ -1146,6 +1297,111 @@ void MainWindow::setChatMode(const bool log) {
         logTabButton_->setChecked(log);
     }
     chatStack_->setCurrentWidget(log ? static_cast<QWidget*>(logView_) : static_cast<QWidget*>(chatView_));
+    if (!log) {
+        unreadChat_ = 0;
+        updateChatBadge();
+        if (chatView_) chatView_->verticalScrollBar()->setValue(chatView_->verticalScrollBar()->maximum());
+    }
+}
+
+QString MainWindow::chatServerKey() const {
+    if (!serverKey_.isEmpty()) return serverKey_;
+    // Before the first connection the key is derived from the fields so the
+    // history of a server can be read even from the connect page.
+    return QStringLiteral("%1:%2").arg(hostEdit_ ? hostEdit_->text().trimmed() : QString(),
+                                       QString::number(portSpin_ ? portSpin_->value() : 0));
+}
+
+void MainWindow::updateChatBadge() {
+    if (!chatTabButton_) return;
+    chatTabButton_->setText(unreadChat_ > 0
+                                ? QStringLiteral("Chat · %1").arg(unreadChat_ > 99 ? QStringLiteral("99+")
+                                                                                  : QString::number(unreadChat_))
+                                : QStringLiteral("Chat"));
+    const bool unread = unreadChat_ > 0;
+    if (chatTabButton_->property("unread").toBool() != unread) {
+        chatTabButton_->setProperty("unread", unread);
+        chatTabButton_->style()->unpolish(chatTabButton_);
+        chatTabButton_->style()->polish(chatTabButton_);
+        chatTabButton_->update();
+    }
+}
+
+void MainWindow::rebuildChatView() {
+    if (!chatView_) return;
+    chatView_->clear();
+    const QString nickname = nicknameEdit_->text().trimmed();
+    for (qsizetype index = 0; index < chatEntries_.size(); ++index) {
+        const bool grouped =
+            index > 0 && vibez::ui::ShouldGroup(chatEntries_.at(index - 1), chatEntries_.at(index));
+        const vibez::ui::ChatEntry& entry = chatEntries_.at(index);
+        chatView_->appendHtml(vibez::ui::ChatMessageHtml(
+            entry, vibez::ui::theme::avatarColor(entry.author).name(), nickname, grouped));
+    }
+    chatView_->verticalScrollBar()->setValue(chatView_->verticalScrollBar()->maximum());
+}
+
+void MainWindow::reloadChatForChannel(const quint32 channelId) {
+    if (!chatView_ || channelId == 0) return;
+    chatHistoryChannel_ = channelId;
+    chatEntries_ = chatStore_.load(chatServerKey(), channelId, 200);
+    rebuildChatView();
+    unreadChat_ = 0;
+    updateChatBadge();
+    // Typing state belongs to the channel we just left.
+    typingUsers_.clear();
+    typingUntilMs_.clear();
+    lastTypingSentMs_ = 0;
+    refreshTypingIndicator();
+    if (!chatEntries_.isEmpty()) {
+        appendLog(QStringLiteral("Histórico local de %1 carregado (%2 mensagens).")
+                      .arg(channelName(channelId))
+                      .arg(chatEntries_.size()));
+    }
+}
+
+void MainWindow::onTypingReceived(const quint32 userId, const QString& name) {
+    if (userId == 0 || userId == controller_->sessionId() || name.isEmpty()) return;
+    typingUsers_.insert(userId, name);
+    typingUntilMs_.insert(userId, QDateTime::currentMSecsSinceEpoch() + 4000);
+    refreshTypingIndicator();
+}
+
+void MainWindow::refreshTypingIndicator() {
+    if (!typingStatus_) return;
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (auto it = typingUntilMs_.begin(); it != typingUntilMs_.end();) {
+        if (it.value() <= now) {
+            typingUsers_.remove(it.key());
+            it = typingUntilMs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (typingUsers_.isEmpty()) {
+        typingStatus_->clear();
+        typingStatus_->setVisible(false);
+        if (typingTimer_) typingTimer_->stop();
+        return;
+    }
+
+    QStringList names = typingUsers_.values();
+    names.sort(Qt::CaseInsensitive);
+    QString text;
+    if (names.size() == 1) {
+        text = QStringLiteral("%1 está digitando…").arg(names.first());
+    } else if (names.size() == 2) {
+        text = QStringLiteral("%1 e %2 estão digitando…").arg(names.at(0), names.at(1));
+    } else {
+        text = QStringLiteral("%1, %2 e mais %3 estão digitando…")
+                   .arg(names.at(0), names.at(1))
+                   .arg(names.size() - 2);
+    }
+    typingStatus_->setText(text);
+    typingStatus_->setVisible(true);
+    if (typingTimer_ && !typingTimer_->isActive()) typingTimer_->start();
 }
 
 void MainWindow::toggleMicrophone(const bool active) {
@@ -1283,6 +1539,8 @@ void MainWindow::toggleSharing(const bool sharing) {
         sharedScreen_ = screen;
         sharing_ = true;
         forceKeyframe_ = true;
+        shareWidth_ = static_cast<quint16>(size.width());
+        shareHeight_ = static_cast<quint16>(size.height());
         shareTimer_->start(1000 / shareFps_);
         appendLog(QStringLiteral("Compartilhando tela em %1×%2.")
                       .arg(size.width())
@@ -1290,6 +1548,8 @@ void MainWindow::toggleSharing(const bool sharing) {
     } else {
         shareTimer_->stop();
         sharedScreen_ = nullptr;
+        shareWidth_ = 0;
+        shareHeight_ = 0;
         QString ignored;
         controller_->setSystemAudioEnabled(false, ignored);
         controller_->setSharing(false, 0, 0);
@@ -1851,10 +2111,23 @@ void MainWindow::refreshMemberList() {
     if (memberCount_) memberCount_->setText(QString::number(members.size()));
 
     QString activeChannel = QStringLiteral("Sem canal");
+    quint32 activeChannelId = 0;
     if (selfId != 0) {
         const auto self = std::find_if(users.begin(), users.end(),
                                        [selfId](const auto& user) { return user.id == selfId; });
-        if (self != users.end() && self->channel != 0) activeChannel = channelName(self->channel);
+        if (self != users.end() && self->channel != 0) {
+            activeChannelId = self->channel;
+            activeChannel = channelName(self->channel);
+        }
+    }
+    // Entering a different channel swaps the conversation: load its local
+    // history once instead of showing the previous channel's messages.
+    if (activeChannelId != 0 && activeChannelId != chatHistoryChannel_) {
+        reloadChatForChannel(activeChannelId);
+    } else if (activeChannelId == 0 && !typingUsers_.isEmpty()) {
+        typingUsers_.clear();
+        typingUntilMs_.clear();
+        refreshTypingIndicator();
     }
     if (currentChannel_) currentChannel_->setText(activeChannel);
     if (headerChannel_) headerChannel_->setText(activeChannel == QStringLiteral("Sem canal")
@@ -1977,12 +2250,17 @@ void MainWindow::showConnectPage() {
     refreshShareButtons();
     if (shareTimer_) shareTimer_->stop();
     sharedScreen_ = nullptr;
+    shareWidth_ = 0;
+    shareHeight_ = 0;
     forceKeyframe_ = false;
+    // The next connection must start without a channel to rejoin.
+    currentChannelId_ = 0;
 
     // A new connection starts a new presence baseline: the first snapshot must
     // not be announced as a wave of "someone joined" notifications.
     presencePrimed_ = false;
     reconnectNotified_ = false;
+    sessionSeen_ = false;
     knownUsers_.clear();
     syncTray();
 }
@@ -2008,6 +2286,16 @@ void MainWindow::clearRoom() {
     memberCount_->setText(QStringLiteral("0"));
     chatView_->clear();
     chatInput_->clear();
+    // The file stays on disk; only the on-screen conversation is cleared.
+    chatEntries_.clear();
+    chatHistoryChannel_ = 0;
+    unreadChat_ = 0;
+    typingUsers_.clear();
+    typingUntilMs_.clear();
+    if (typingTimer_) typingTimer_->stop();
+    if (typingStatus_) typingStatus_->setVisible(false);
+    lastTypingSentMs_ = 0;
+    updateChatBadge();
     currentChannel_->setText(QStringLiteral("Sem canal"));
     headerChannel_->setText(QStringLiteral("Nenhum canal"));
     voiceStatus_->setText(QStringLiteral("Não conectado à voz"));
@@ -2116,6 +2404,17 @@ void MainWindow::quitApplication() {
     // close() stops the event loop only while a window is visible; quitting from
     // the tray must work even when the window is hidden.
     QCoreApplication::quit();
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    // Bringing the window back to the front while the Chat tab is visible means
+    // the user is reading the conversation: the unread counter is stale.
+    if (event->type() == QEvent::ActivationChange && isActiveWindow() &&
+        chatStack_ && chatStack_->currentWidget() == chatView_ && unreadChat_ > 0) {
+        unreadChat_ = 0;
+        updateChatBadge();
+    }
+    QMainWindow::changeEvent(event);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

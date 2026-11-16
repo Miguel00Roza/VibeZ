@@ -30,7 +30,7 @@ constexpr std::uint8_t kMediaFlagSystemAudio = 0x02;
 enum class ControlType : std::uint8_t {
     Hello = 1, HelloAccepted = 2, Error = 3, CreateChannel = 4, RemoveChannel = 5,
     JoinChannel = 6, LeaveChannel = 7, ChannelSnapshot = 8, PresenceSnapshot = 9, SetMuted = 10,
-    SetSharing = 11, RequestKeyframe = 12, ChatMessage = 13,
+    SetSharing = 11, RequestKeyframe = 12, ChatMessage = 13, Typing = 14,
 };
 
 enum class MediaType : std::uint8_t { Audio = 1, Video = 2, Keepalive = 3 };

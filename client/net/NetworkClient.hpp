@@ -75,6 +75,8 @@ public:
                    std::span<const std::uint8_t> payload);
     bool RequestKeyframe(std::uint32_t targetSessionId);
     bool SendChat(std::string_view text);
+    // Ephemeral "I am typing" tick; the server relays it to the channel.
+    bool SendTyping();
 
     void SetAudioSink(MediaSink sink);
     void SetVideoSink(MediaSink sink);

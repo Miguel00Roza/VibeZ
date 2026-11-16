@@ -1,11 +1,23 @@
 #include "client/ui/SessionController.hpp"
 
+#include "client/audio/WasapiDevices.hpp"
+
+#include <QDateTime>
+
 #include <span>
 #include <utility>
 
 SessionController::SessionController(QObject* parent) : QObject(parent) {
     pollTimer_.setInterval(20);
     connect(&pollTimer_, &QTimer::timeout, this, &SessionController::pollEvents);
+
+    // Two seconds is fast enough to notice a headset being unplugged without
+    // polling COM devices on every frame tick.
+    audioWatchdog_.setInterval(2000);
+    connect(&audioWatchdog_, &QTimer::timeout, this, [this] {
+        checkAudioHealth();
+        pollDefaultAudioDevices();
+    });
 }
 
 SessionController::~SessionController() { stop(); }
@@ -42,7 +54,16 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
 
     session_ = std::move(session);
     running_ = true;
+    reconnectAttempt_ = 0;
+    audioWasHealthy_ = false;
+    audioRecovering_ = false;
+    audioDownSinceMs_ = 0;
+    nextAudioRetryMs_ = 0;
+    audioRetryPolicy_.Reset();
+    deviceBaselineSet_ = false;
     pollTimer_.start();
+    audioWatchdog_.start();
+    pollDefaultAudioDevices();
     emit connectionStateChanged();
     emit audioStateChanged();
     return true;
@@ -50,6 +71,16 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
 
 void SessionController::stop() {
     pollTimer_.stop();
+    audioWatchdog_.stop();
+    reconnectAttempt_ = 0;
+    audioWasHealthy_ = false;
+    audioRecovering_ = false;
+    audioDownSinceMs_ = 0;
+    nextAudioRetryMs_ = 0;
+    audioRetryPolicy_.Reset();
+    deviceBaselineSet_ = false;
+    defaultCaptureId_.clear();
+    defaultPlaybackId_.clear();
     running_ = false;
     if (session_) {
         session_->SetVideoFrameCallback({});
@@ -122,6 +153,8 @@ bool SessionController::sendChat(const QString& text) {
     return session_ && session_->SendChat(text.toStdString());
 }
 
+bool SessionController::sendTyping() { return session_ && session_->SendTyping(); }
+
 void SessionController::setUserVolume(const quint32 userId, const float volume) {
     if (session_) session_->SetUserVolume(userId, volume);
 }
@@ -149,6 +182,8 @@ bool SessionController::restartAudio(QString& error) {
 vibez::client::ConnectionState SessionController::state() const {
     return session_ ? session_->State() : vibez::client::ConnectionState::Disconnected;
 }
+
+quint32 SessionController::reconnectAttempt() const { return reconnectAttempt_; }
 
 void SessionController::setAudioDevices(const QString& captureId, const QString& playbackId) {
     captureDeviceId_ = captureId;
@@ -221,6 +256,11 @@ void SessionController::pollEvents() {
         switch (event->type) {
         case NetworkEvent::Type::StateChanged:
             stateChanged = true;
+            if (event->state == vibez::client::ConnectionState::Reconnecting) {
+                reconnectAttempt_ = event->attempt;
+            } else if (event->state == vibez::client::ConnectionState::Connected) {
+                reconnectAttempt_ = 0;
+            }
             if (event->state != vibez::client::ConnectionState::Connected && sessionId_ != 0) {
                 sessionId_ = 0;
                 sessionDataChanged = true;
@@ -248,6 +288,9 @@ void SessionController::pollEvents() {
             emit chatMessageReceived(event->sessionId, QString::fromStdString(event->senderName),
                                      QString::fromStdString(event->text));
             break;
+        case NetworkEvent::Type::Typing:
+            emit typingReceived(event->sessionId, QString::fromStdString(event->senderName));
+            break;
         }
     }
 
@@ -255,4 +298,93 @@ void SessionController::pollEvents() {
     if (sessionDataChanged) emit sessionChanged();
     if (channelDataChanged) emit channelsChanged();
     if (userDataChanged) emit usersChanged();
+}
+
+void SessionController::checkAudioHealth() {
+    if (!session_ || session_->State() != vibez::client::ConnectionState::Connected) return;
+
+    const bool microphoneOk = session_->MicrophoneRunning();
+    const bool playbackOk = session_->PlaybackRunning();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    if (microphoneOk && playbackOk) {
+        audioDownSinceMs_ = 0;
+        audioRetryPolicy_.Reset();
+        audioWasHealthy_ = true;
+        if (audioRecovering_) {
+            audioRecovering_ = false;
+            emit audioRecovered();
+        }
+        return;
+    }
+
+    // A machine that never had a working microphone must not have its engine
+    // restarted forever: only babysit audio that already worked this session.
+    if (!audioWasHealthy_) return;
+    if (audioDownSinceMs_ == 0) {
+        audioDownSinceMs_ = now;
+        return;
+    }
+    // WasapiCapture/WasapiPlayback reopen the endpoint on their own while the
+    // device is gone; give them a few seconds before rebuilding the engine.
+    constexpr qint64 kGraceMs = 4000;
+    if (now - audioDownSinceMs_ < kGraceMs) return;
+    if (now < nextAudioRetryMs_) return;
+
+    if (audioRetryPolicy_.exhausted()) {
+        if (audioRecovering_) {
+            audioRecovering_ = false;
+            emit audioRecoveryFailed(QStringLiteral(
+                "O áudio não voltou depois de várias tentativas. Use \"Reiniciar áudio\" ou confira o dispositivo no Windows."));
+        }
+        return;
+    }
+
+    audioRecovering_ = true;
+    nextAudioRetryMs_ = now + audioRetryPolicy_.NextDelayMs();
+    std::string nativeError;
+    if (!session_->RestartAudio(nativeError) && !nativeError.empty()) {
+        emit errorRaised(QString::fromStdString(nativeError));
+    }
+    emit audioStateChanged();
+}
+
+void SessionController::pollDefaultAudioDevices() {
+    if (!session_) return;
+
+    const QString capture = QString::fromStdWString(
+        vibez::audio::DefaultAudioDeviceId(vibez::audio::AudioDeviceFlow::Capture));
+    const QString playback = QString::fromStdWString(
+        vibez::audio::DefaultAudioDeviceId(vibez::audio::AudioDeviceFlow::Render));
+
+    if (!deviceBaselineSet_) {
+        // The first sample describes the endpoint the streams were opened with.
+        deviceBaselineSet_ = true;
+        defaultCaptureId_ = capture;
+        defaultPlaybackId_ = playback;
+        return;
+    }
+
+    const bool captureChanged = capture != defaultCaptureId_;
+    const bool playbackChanged = playback != defaultPlaybackId_;
+    defaultCaptureId_ = capture;
+    defaultPlaybackId_ = playback;
+    if (!captureChanged && !playbackChanged) return;
+
+    // A device pinned in the settings dialog wins over the Windows default;
+    // only the endpoints left on "padrão do Windows" follow the change.
+    const bool followsCapture = captureChanged && captureDeviceId_.isEmpty();
+    const bool followsPlayback = playbackChanged && playbackDeviceId_.isEmpty();
+    if (!followsCapture && !followsPlayback) return;
+    if (session_->State() != vibez::client::ConnectionState::Connected) return;
+
+    std::string nativeError;
+    session_->RestartAudio(nativeError);
+    // The streams now point at the new endpoint; the watchdog takes over if
+    // they do not come up.
+    audioDownSinceMs_ = 0;
+    nextAudioRetryMs_ = 0;
+    audioRetryPolicy_.Reset();
+    emit audioDevicesSwitched();
+    emit audioStateChanged();
 }

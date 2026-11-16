@@ -6,7 +6,7 @@
 #define VIBEZ_VERSION_MINOR 1
 #define VIBEZ_VERSION_PATCH 0
 #define VIBEZ_VERSION_BUILD 0
-#define VIBEZ_VERSION_STRING "0.1.0.0"
+#define VIBEZ_VERSION_STRING "0.3.0.0"
 
 IDI_VIBEZ_SERVER ICON "../installer/vibez-server.ico"
 

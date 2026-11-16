@@ -1,6 +1,7 @@
 #pragma once
 
 #include "client/ui/PresenceDiff.hpp"
+#include "client/ui/ChatHistoryStore.hpp"
 #include "client/ui/ScreenStage.hpp"
 #include "client/ui/SettingsStore.hpp"
 
@@ -11,6 +12,7 @@
 #include <QString>
 
 namespace vibez::ui {
+class ChatInput;
 class MemberList;
 class StageWindow;
 class TrayController;
@@ -43,6 +45,7 @@ public slots:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void changeEvent(QEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
 private:
@@ -74,13 +77,24 @@ private:
     void disconnectFromServer();
     void onConnectionStateChanged();
     void onSessionChanged();
+    void resyncAfterReconnect();
     void onChannelsChanged();
     void onUsersChanged();
     void onJoinSelectedChannel();
     void onCreateChannel();
     void sendChat();
     void appendChat(const QString& author, quint32 userId, const QString& text);
+    // Ephemeral typing state: throttled outbound ticks and the "Fulano está
+    // digitando…" footer with a four-second TTL.
+    void onTypingReceived(quint32 userId, const QString& name);
+    void refreshTypingIndicator();
     void setChatMode(bool log);
+    // Loads the local history of a channel into the chat view and resets the
+    // unread counter. Called whenever the user joins a different channel.
+    void reloadChatForChannel(quint32 channelId);
+    void rebuildChatView();
+    void updateChatBadge();
+    [[nodiscard]] QString chatServerKey() const;
     void toggleMicrophone(bool active);
     void toggleSharing(bool sharing);
     void requestKeyframeFromSelection();
@@ -146,6 +160,7 @@ private:
     QPushButton* serverMenuButton_{};
     QLabel* statusPill_{};
     QLabel* headerChannel_{};
+    QLabel* reconnectBanner_{};
 
     // Sidebar
     QListWidget* channelList_{};
@@ -170,7 +185,8 @@ private:
     QStackedWidget* chatStack_{};
     QPlainTextEdit* chatView_{};
     QPlainTextEdit* logView_{};
-    QLineEdit* chatInput_{};
+    QLabel* typingStatus_{};
+    vibez::ui::ChatInput* chatInput_{};
     vibez::ui::ScreenStage* stageView_{};
     QWidget* stageBar_{};
     QLabel* stageInfo_{};
@@ -198,6 +214,8 @@ private:
     QSet<quint32> userAudioApplied_;
     QString lastAudioError_;
     quint32 autoJoinChannel_{};
+    // Channel the user actually joined; restored after an automatic reconnect.
+    quint32 currentChannelId_{};
     quint32 viewingUserId_{};
     bool inRoom_{};
     bool muted_{};
@@ -216,8 +234,22 @@ private:
     bool forceKeyframe_{};
     QScreen* sharedScreen_{};
     QTimer* shareTimer_{};
+    // Announced sharing size, republished to the server after a reconnect.
+    quint16 shareWidth_{};
+    quint16 shareHeight_{};
 
     vibez::ui::AppSettings settings_;
+    // Chat with memory: one JSONL file per server + channel, plus the entries
+    // currently rendered so grouping can be recomputed after a history load.
+    vibez::ui::ChatHistoryStore chatStore_;
+    QVector<vibez::ui::ChatEntry> chatEntries_;
+    QString serverKey_;
+    quint32 chatHistoryChannel_{};
+    int unreadChat_{};
+    QHash<quint32, QString> typingUsers_;
+    QHash<quint32, qint64> typingUntilMs_;
+    QTimer* typingTimer_{};
+    qint64 lastTypingSentMs_{};
     int pushToTalkVirtualKey_{};
     bool pushToTalkEnabled_{};
     bool pushToTalkHeld_{};
@@ -231,4 +263,8 @@ private:
     bool trayHintShown_{};
     bool quitting_{};
     bool reconnectNotified_{};
+    // True once a HelloAccepted has been processed for this connection; the
+    // first one must not run the reconnect resync (it would duplicate the
+    // channel join performed by --join-channel/auto-join).
+    bool sessionSeen_{};
 };

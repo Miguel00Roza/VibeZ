@@ -13,7 +13,7 @@
 param(
     [ValidateSet('Client', 'Server', 'All')]
     [string]$Product = 'Client',
-    [string]$AppVersion = '0.2.0',
+    [string]$AppVersion = '0.3.0',
     [string]$BuildDir = 'out/build/vibez-windows-debug',
     [string]$Iscc,
     [switch]$SkipBuild,
