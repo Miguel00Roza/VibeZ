@@ -49,7 +49,12 @@ function Get-BinaryImports {
 # directory, so no vcredist install and no administrator rights are needed.
 function Copy-CrtRuntime {
     param([string]$Destination)
-    $roots = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue |
+    # Visual Studio installs under "Program Files" or "Program Files (x86)"
+    # depending on the edition; Build Tools is commonly the latter.
+    $roots = @(
+        Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue
+        Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT' -Directory -ErrorAction SilentlyContinue
+    ) |
         Where-Object { $_.FullName -notmatch 'onecore' -and (Test-Path (Join-Path $_.FullName 'msvcp140.dll')) } |
         Sort-Object FullName -Descending
     if (-not $roots) { Fail 'Nao encontrei o runtime C++ (Microsoft.VC*.CRT) do Visual Studio.' }
