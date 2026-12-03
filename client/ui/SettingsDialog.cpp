@@ -4,6 +4,7 @@
 #include "client/audio/WasapiCapture.hpp"
 #include "client/audio/WasapiDevices.hpp"
 #include "client/audio/WasapiPlayback.hpp"
+#include "VibeZVersion.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -155,7 +156,7 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, const bool connected
     sections_->setFrameShape(QFrame::NoFrame);
     sections_->setFocusPolicy(Qt::NoFocus);
     for (const QString& section : {QStringLiteral("Áudio"), QStringLiteral("Identidade"),
-                                   QStringLiteral("Vídeo")}) {
+                                   QStringLiteral("Vídeo"), QStringLiteral("Atualizações")}) {
         auto* item = new QListWidgetItem(section);
         item->setSizeHint(QSize(0, 38));
         sections_->addItem(item);
@@ -169,12 +170,15 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, const bool connected
     auto* audioTab = new QWidget;
     auto* identityTab = new QWidget;
     auto* videoTab = new QWidget;
+    auto* updatesTab = new QWidget;
     buildAudioTab(audioTab);
     buildIdentityTab(identityTab);
     buildVideoTab(videoTab);
+    buildUpdatesTab(updatesTab);
     stack_->addWidget(audioTab);
     stack_->addWidget(identityTab);
     stack_->addWidget(videoTab);
+    stack_->addWidget(updatesTab);
     body->addWidget(stack_, 1);
     connect(sections_, &QListWidget::currentRowChanged, stack_, &QStackedWidget::setCurrentIndex);
     layout->addLayout(body, 1);
@@ -418,6 +422,104 @@ void SettingsDialog::buildVideoTab(QWidget* tab) {
     connect(pushToTalkCheck_, &QCheckBox::toggled, pushToTalkKey_, &QWidget::setEnabled);
 }
 
+void SettingsDialog::buildUpdatesTab(QWidget* tab) {
+    auto* layout = new QVBoxLayout(tab);
+    layout->setContentsMargins(28, 24, 28, 24);
+    layout->setSpacing(12);
+
+    auto* title = new QLabel(QStringLiteral("Atualizações"));
+    title->setObjectName(QStringLiteral("settingsTitle"));
+    auto* subtitle = new QLabel(QStringLiteral("O VibeZ baixa e instala novas versões sozinho."));
+    subtitle->setObjectName(QStringLiteral("hint"));
+    layout->addWidget(title);
+    layout->addWidget(subtitle);
+
+    auto* versionBox = new QGroupBox(QStringLiteral("Versão"), tab);
+    auto* versionForm = new QFormLayout(versionBox);
+    auto* installed = new QLabel(QStringLiteral(VIBEZ_VERSION_STRING));
+    installed->setObjectName(QStringLiteral("updateInstalledVersion"));
+    versionForm->addRow(QStringLiteral("Instalada"), installed);
+    layout->addWidget(versionBox);
+
+    updateCheckOnStartup_ = new QCheckBox(QStringLiteral("Verificar atualizações ao iniciar"));
+    updateCheckOnStartup_->setObjectName(QStringLiteral("checkUpdatesOnStartup"));
+    updateCheckOnStartup_->setChecked(settings_.updates.checkOnStartup);
+    updateCheckOnStartup_->setToolTip(
+        QStringLiteral("Consulta o GitHub no máximo uma vez por dia; nada é enviado sobre você."));
+    layout->addWidget(updateCheckOnStartup_);
+
+    auto* row = new QHBoxLayout;
+    checkUpdatesButton_ = new QPushButton(QStringLiteral("Verificar agora"));
+    checkUpdatesButton_->setObjectName(QStringLiteral("checkUpdatesButton"));
+    checkUpdatesButton_->setCursor(Qt::PointingHandCursor);
+    installUpdateButton_ = new QPushButton(QStringLiteral("Baixar e instalar"));
+    installUpdateButton_->setObjectName(QStringLiteral("installUpdateButton"));
+    installUpdateButton_->setCursor(Qt::PointingHandCursor);
+    installUpdateButton_->setVisible(false);
+    row->addWidget(checkUpdatesButton_);
+    row->addWidget(installUpdateButton_);
+    row->addStretch(1);
+    layout->addLayout(row);
+
+    updateStatus_ = new QLabel(QStringLiteral("Ainda não verificado nesta sessão."));
+    updateStatus_->setObjectName(QStringLiteral("updateStatus"));
+    updateStatus_->setWordWrap(true);
+    layout->addWidget(updateStatus_);
+
+    updateNotes_ = new QLabel;
+    updateNotes_->setObjectName(QStringLiteral("updateNotes"));
+    updateNotes_->setWordWrap(true);
+    updateNotes_->setVisible(false);
+    layout->addWidget(updateNotes_);
+
+    auto* note = new QLabel(
+        QStringLiteral("As atualizações vêm das releases oficiais do GitHub e são conferidas com uma "
+                       "assinatura digital antes de qualquer instalação. O cliente fecha, o instalador "
+                       "roda em silêncio e o VibeZ abre de novo."));
+    note->setObjectName(QStringLiteral("hint"));
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    layout->addStretch(1);
+
+    connect(checkUpdatesButton_, &QPushButton::clicked, this, [this] {
+        checkUpdatesButton_->setEnabled(false);
+        updateStatus_->setText(QStringLiteral("Consultando atualizações…"));
+        emit checkForUpdatesRequested();
+    });
+    connect(installUpdateButton_, &QPushButton::clicked, this, [this] {
+        saveWidgets();
+        emit installUpdateRequested();
+        // The download and the restart prompt belong to the main window; closing
+        // the settings dialog first avoids a second modal window on top of it.
+        accept();
+    });
+}
+
+void SettingsDialog::setUpdateStatus(const QString& text, const bool busy) {
+    if (!updateStatus_) return;
+    updateStatus_->setText(text);
+    if (checkUpdatesButton_) checkUpdatesButton_->setEnabled(!busy);
+    if (installUpdateButton_) installUpdateButton_->setEnabled(!busy);
+}
+
+void SettingsDialog::setUpdateAvailable(const QString& version, const QString& notes) {
+    if (!updateStatus_ || !installUpdateButton_) return;
+    updateStatus_->setText(QStringLiteral("Atualização %1 disponível.").arg(version));
+    if (checkUpdatesButton_) checkUpdatesButton_->setEnabled(true);
+    installUpdateButton_->setText(QStringLiteral("Baixar e instalar %1").arg(version));
+    installUpdateButton_->setEnabled(true);
+    installUpdateButton_->setVisible(true);
+    if (updateNotes_) {
+        updateNotes_->setText(notes.trimmed());
+        updateNotes_->setVisible(!notes.trimmed().isEmpty());
+    }
+}
+
+void SettingsDialog::clearUpdateAvailable() {
+    if (installUpdateButton_) installUpdateButton_->setVisible(false);
+    if (updateNotes_) updateNotes_->setVisible(false);
+}
+
 void SettingsDialog::reloadDevices() {
     const QString micId = micCombo_->count() > 0 ? micCombo_->currentData().toString() : settings_.audio.captureDeviceId;
     const QString speakerId = speakerCombo_->count() > 0 ? speakerCombo_->currentData().toString()
@@ -545,6 +647,8 @@ void SettingsDialog::saveWidgets() {
     settings_.pushToTalk.enabled = pushToTalkCheck_->isChecked();
     const QKeySequence sequence = pushToTalkKey_->keySequence();
     if (!sequence.isEmpty()) settings_.pushToTalk.shortcut = sequence.toString(QKeySequence::PortableText);
+
+    if (updateCheckOnStartup_) settings_.updates.checkOnStartup = updateCheckOnStartup_->isChecked();
 }
 
 void SettingsDialog::accept() {

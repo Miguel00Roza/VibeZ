@@ -1,0 +1,9 @@
+#pragma once
+
+// Generated from version.txt by CMake. Do not edit the generated copy.
+// VIBEZ_VERSION_STRING is the single source of truth for the client, the
+// server, the Windows resources and the installer.
+#define VIBEZ_VERSION_STRING "@PROJECT_VERSION@"
+#define VIBEZ_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define VIBEZ_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define VIBEZ_VERSION_PATCH @PROJECT_VERSION_PATCH@

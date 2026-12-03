@@ -86,6 +86,12 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
     settings.tray.closeToTray = ini.value(QStringLiteral("closeToTray"), true).toBool();
     ini.endGroup();
 
+    ini.beginGroup(QStringLiteral("update"));
+    settings.updates.checkOnStartup = ini.value(QStringLiteral("checkOnStartup"), true).toBool();
+    const qint64 lastCheck = ini.value(QStringLiteral("lastCheckUtc"), 0).toLongLong();
+    if (lastCheck > 0) settings.updates.lastCheckUtc = lastCheck;
+    ini.endGroup();
+
     // Per-user audio is a JSON map under one key: nicknames are free text (and
     // may contain '/'), so they must not become INI group names. The JSON is
     // base64-encoded because INI treats quotes and backslashes specially.
@@ -156,6 +162,11 @@ void AppSettings::SaveTo(const QString& path) const {
 
     ini.beginGroup(QStringLiteral("tray"));
     ini.setValue(QStringLiteral("closeToTray"), tray.closeToTray);
+    ini.endGroup();
+
+    ini.beginGroup(QStringLiteral("update"));
+    ini.setValue(QStringLiteral("checkOnStartup"), updates.checkOnStartup);
+    ini.setValue(QStringLiteral("lastCheckUtc"), updates.lastCheckUtc);
     ini.endGroup();
 
     QJsonObject profiles;

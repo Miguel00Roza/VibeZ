@@ -1,6 +1,20 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(VibeZ VERSION 0.3.0 LANGUAGES CXX)
+# version.txt is the single source of truth for the client, the server, the
+# Windows resources and the installer. Never hard-code the version elsewhere.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt" VIBEZ_VERSION LIMIT_COUNT 1)
+string(STRIP "${VIBEZ_VERSION}" VIBEZ_VERSION)
+if(NOT VIBEZ_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "version.txt must contain a semantic version such as 0.4.0")
+endif()
+
+project(VibeZ VERSION ${VIBEZ_VERSION} LANGUAGES CXX)
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/common/Version.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/VibeZVersion.hpp"
+    @ONLY)
+include_directories("${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +25,21 @@ option(VIBEZ_BUILD_CLIENT "Build the Windows Qt client" ${WIN32})
 
 if(VIBEZ_BUILD_CLIENT AND NOT WIN32)
     message(FATAL_ERROR "The VibeZ client targets Windows. Use -DVIBEZ_BUILD_CLIENT=OFF to build only the server.")
+endif()
+
+if(WIN32 AND VIBEZ_BUILD_CLIENT)
+    set(VIBEZ_CLIENT_ICON "${CMAKE_CURRENT_SOURCE_DIR}/installer/vibez.ico")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/client/ui/VibeZ.rc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/VibeZ.rc"
+        @ONLY)
+endif()
+if(WIN32 AND VIBEZ_BUILD_SERVER)
+    set(VIBEZ_SERVER_ICON "${CMAKE_CURRENT_SOURCE_DIR}/installer/vibez-server.ico")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/server/VibeZServer.rc.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/VibeZServer.rc"
+        @ONLY)
 endif()
 
 # The web page HTML and the server messages contain accented Portuguese text.
@@ -44,7 +73,7 @@ else()
 endif()
 
 if(VIBEZ_BUILD_CLIENT)
-    find_package(Qt6 REQUIRED COMPONENTS Widgets)
+    find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 endif()
 
 function(vibez_set_warnings target)
@@ -102,6 +131,24 @@ if(VIBEZ_BUILD_CLIENT)
     target_link_libraries(vibez_client_core PUBLIC vibez_net vibez_audio)
     target_compile_options(vibez_client_core PRIVATE /W4 /permissive- /Zc:__cplusplus)
 
+    # Update manifest parsing, version comparison, signature verification and
+    # the HTTPS downloader. Kept separate from vibez_ui so the logic is testable
+    # without building the whole GUI.
+    add_library(vibez_update
+        client/update/UpdateManifest.cpp
+        client/update/UpdateManifest.hpp
+        client/update/UpdateSignature.cpp
+        client/update/UpdateSignature.hpp
+        client/update/UpdateService.cpp
+        client/update/UpdateService.hpp
+        client/update/UpdateInstaller.cpp
+        client/update/UpdateInstaller.hpp
+        client/update/UpdatePublicKey.hpp
+    )
+    target_include_directories(vibez_update PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_update PUBLIC Qt6::Core Qt6::Network bcrypt)
+    target_compile_options(vibez_update PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+
     # Qt adapter and main window. Only this layer depends on Qt; the core stays
     # usable by the console client and tests.
     add_library(vibez_ui
@@ -134,7 +181,7 @@ if(VIBEZ_BUILD_CLIENT)
         client/ui/ChatInput.hpp
     )
     target_include_directories(vibez_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(vibez_ui PUBLIC vibez_client_core Qt6::Widgets d3d11 dwmapi windowsapp)
+    target_link_libraries(vibez_ui PUBLIC vibez_client_core vibez_update Qt6::Widgets d3d11 dwmapi windowsapp)
     target_compile_options(vibez_ui PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
 
     # The console client is kept for scripting and headless tests.
@@ -143,10 +190,22 @@ if(VIBEZ_BUILD_CLIENT)
     target_link_libraries(VibeZConsole PRIVATE vibez_client_core)
 
     # GUI client. VibeZ.exe is the user-facing application.
-    add_executable(VibeZClient WIN32 client/ui/main.cpp client/ui/VibeZ.rc)
+    add_executable(VibeZClient WIN32 client/ui/main.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/VibeZ.rc")
     set_target_properties(VibeZClient PROPERTIES OUTPUT_NAME "VibeZ")
     target_link_libraries(VibeZClient PRIVATE vibez_ui)
     target_compile_options(VibeZClient PRIVATE /utf-8)
+
+    # Tiny Win32 helper used by the in-app updater. It must stay independent of
+    # Qt: it runs while the installer replaces VibeZ.exe and all Qt DLLs.
+    add_executable(VibeZUpdater WIN32 client/update/UpdaterMain.cpp)
+    set_target_properties(VibeZUpdater PROPERTIES OUTPUT_NAME "VibeZUpdater")
+    target_compile_options(VibeZUpdater PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+
+    add_custom_command(TARGET VibeZClient POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:VibeZUpdater>" "$<TARGET_FILE_DIR:VibeZClient>"
+        COMMENT "Copying VibeZUpdater.exe beside VibeZ.exe"
+        VERBATIM)
 
     # Copies the Qt plugins (platform, image formats, styles) beside the GUI
     # binary. vcpkg's windeployqt locates the release prefix even in a Debug
@@ -231,7 +290,7 @@ if(VIBEZ_BUILD_SERVER)
     vibez_set_warnings(vibez_server_config)
 
     if(WIN32)
-        add_executable(VibeZServer server/src/main.cpp server/VibeZServer.rc)
+        add_executable(VibeZServer server/src/main.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/VibeZServer.rc")
         copy_opus_runtime(VibeZServer)
     else()
         add_executable(VibeZServer server/src/main.cpp)
@@ -281,6 +340,13 @@ if(BUILD_TESTING)
     endif()
 
     if(WIN32 AND VIBEZ_BUILD_CLIENT)
+        # Update pipeline without the GUI: version comparison, manifest schema,
+        # ECDSA signature validation and the HTTP download/verification flow.
+        add_executable(vibez_update_tests tests/UpdateTests.cpp)
+        target_link_libraries(vibez_update_tests PRIVATE vibez_update Qt6::Network)
+        target_compile_options(vibez_update_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+        add_test(NAME vibez_update_tests COMMAND vibez_update_tests)
+
         add_executable(vibez_audio_tests tests/AudioTests.cpp)
         target_link_libraries(vibez_audio_tests PRIVATE vibez_audio)
         target_compile_options(vibez_audio_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
@@ -414,6 +480,7 @@ if(BUILD_TESTING)
         endif()
 
         set_tests_properties(
+            vibez_update_tests
             vibez_audio_tests
             vibez_audio_device_tests
             vibez_chat_tests
@@ -436,7 +503,7 @@ if(BUILD_TESTING)
 endif()
 
 if(VIBEZ_BUILD_CLIENT)
-    install(TARGETS VibeZClient VibeZConsole RUNTIME DESTINATION .)
+    install(TARGETS VibeZClient VibeZUpdater VibeZConsole RUNTIME DESTINATION .)
 endif()
 if(VIBEZ_BUILD_SERVER)
     install(TARGETS VibeZServer RUNTIME DESTINATION .)

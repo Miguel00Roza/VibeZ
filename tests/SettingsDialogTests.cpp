@@ -47,20 +47,22 @@ void TestWidgetsReflectTheSavedSettings() {
     saved.video.bitrateMbps = 12;
     saved.pushToTalk.enabled = true;
     saved.pushToTalk.shortcut = QStringLiteral("Ctrl+Alt+V");
+    saved.updates.checkOnStartup = false;
 
     SettingsDialog dialog(saved, true);
 
     auto* sections = dialog.findChild<QListWidget*>(QStringLiteral("settingsSections"));
     CHECK(sections != nullptr);
     if (sections) {
-        CHECK(sections->count() == 3);
+        CHECK(sections->count() == 4);
         CHECK(sections->item(0)->text() == QStringLiteral("Áudio"));
         CHECK(sections->item(1)->text() == QStringLiteral("Identidade"));
         CHECK(sections->item(2)->text() == QStringLiteral("Vídeo"));
+        CHECK(sections->item(3)->text() == QStringLiteral("Atualizações"));
     }
     auto* stack = dialog.findChild<QStackedWidget*>(QStringLiteral("settingsStack"));
     CHECK(stack != nullptr);
-    if (stack) CHECK(stack->count() == 3);
+    if (stack) CHECK(stack->count() == 4);
 
     auto* gain = Find<QSlider>(dialog, "gainSlider");
     auto* master = Find<QSlider>(dialog, "masterSlider");
@@ -72,8 +74,9 @@ void TestWidgetsReflectTheSavedSettings() {
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
     auto* pushToTalkKey = Find<QKeySequenceEdit>(dialog, "pushToTalkKey");
     auto* reconnect = Find<QPushButton>(dialog, "reconnectButton");
+    auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
     if (!gain || !master || !nickname || !port || !fps || !bitrate || !shareAudio || !pushToTalk ||
-        !pushToTalkKey || !reconnect) {
+        !pushToTalkKey || !reconnect || !updateOnStartup) {
         return;
     }
 
@@ -88,6 +91,7 @@ void TestWidgetsReflectTheSavedSettings() {
     // The shortcut editor only makes sense while push-to-talk is on.
     CHECK(pushToTalkKey->isEnabled());
     CHECK(reconnect->isEnabled()); // online: the reconnect shortcut is available
+    CHECK(!updateOnStartup->isChecked());
 }
 
 void TestReconnectIsOnlyOfferedWhenConnected() {
@@ -112,8 +116,9 @@ void TestAcceptCopiesTheWidgetsBack() {
     auto* bitrate = Find<QComboBox>(dialog, "bitrateCombo");
     auto* shareAudio = Find<QCheckBox>(dialog, "shareSystemAudio");
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
+    auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
     if (!gain || !master || !nickname || !host || !port || !fps || !quality || !width || !bitrate ||
-        !shareAudio || !pushToTalk) {
+        !shareAudio || !pushToTalk || !updateOnStartup) {
         return;
     }
 
@@ -128,6 +133,7 @@ void TestAcceptCopiesTheWidgetsBack() {
     bitrate->setCurrentIndex(bitrate->findData(20));
     shareAudio->setChecked(false);
     pushToTalk->setChecked(true);
+    updateOnStartup->setChecked(true);
 
     // QDialog::accept is public; the override is virtual, so the dialog still
     // runs its own saveWidgets() before closing.
@@ -146,6 +152,7 @@ void TestAcceptCopiesTheWidgetsBack() {
     CHECK(!saved.audio.shareSystemAudio);
     CHECK(saved.pushToTalk.enabled);
     CHECK(saved.pushToTalk.shortcut == QStringLiteral("Ctrl+Space"));
+    CHECK(saved.updates.checkOnStartup);
 }
 
 void TestCancelDoesNotTouchTheSettings() {

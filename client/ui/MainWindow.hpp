@@ -15,6 +15,7 @@
 namespace vibez::ui {
 class ChatInput;
 class MemberList;
+class SettingsDialog;
 class StageWindow;
 class TrayController;
 }
@@ -30,6 +31,10 @@ class QSpinBox;
 class QStackedWidget;
 class QTimer;
 class QScreen;
+
+namespace vibez::update {
+class UpdateService;
+}
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -143,6 +148,17 @@ private:
     void notifyIfAway(const QString& title, const QString& body);
     [[nodiscard]] bool windowInForeground() const;
 
+    // Signed GitHub release updates. setupUpdates() wires the service and
+    // schedules the throttled startup check; everything else is driven by the
+    // connect page button and the "Atualizações" settings page.
+    void setupUpdates();
+    void startUpdateCheck(bool userInitiated);
+    void handleUpdateButton();
+    void promptInstallDownloadedUpdate();
+    void refreshUpdateButton();
+    void seedSettingsUpdateState(vibez::ui::SettingsDialog& dialog);
+    void recordUpdateCheck();
+
     SessionController* controller_{};
     QStackedWidget* pages_{};
     QWidget* connectPage_{};
@@ -155,6 +171,10 @@ private:
     QPushButton* connectButton_{};
     QLabel* connectStatus_{};
     QLabel* connectAudio_{};
+    // Update state shown under the connect card. Hidden until configured by
+    // refreshUpdateButton(), which is safe before setupUpdates() runs.
+    QPushButton* updateButton_{};
+    QLabel* versionLabel_{};
 
     // Shell
     QPushButton* railServerButton_{};
@@ -271,6 +291,16 @@ private:
     bool trayHintShown_{};
     bool quitting_{};
     bool reconnectNotified_{};
+
+    // Update flow. The service owns the network and verification; the window
+    // only mirrors the state on the button and asks before restarting.
+    vibez::update::UpdateService* updateService_{};
+    QString pendingInstallerPath_;
+    int updateProgress_{-1};
+    bool updateCheckUserInitiated_{};
+    // The settings dialog is modal and mirrors the update state itself, so the
+    // result handlers must not stack a second message box on top of it.
+    bool updateDialogOpen_{};
     // True once a HelloAccepted has been processed for this connection; the
     // first one must not run the reconnect resync (it would duplicate the
     // channel join performed by --join-channel/auto-join).

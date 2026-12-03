@@ -13,7 +13,8 @@
 param(
     [ValidateSet('Client', 'Server', 'All')]
     [string]$Product = 'Client',
-    [string]$AppVersion = '0.3.0',
+    # version.txt is the single source of truth; override only for a one-off test.
+    [string]$AppVersion,
     [string]$BuildDir = 'out/build/vibez-windows-debug',
     [string]$Iscc,
     [switch]$SkipBuild,
@@ -33,6 +34,13 @@ Push-Location $repoRoot
 try {
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
+
+if (-not $AppVersion) {
+    $AppVersion = (Get-Content 'version.txt' -Raw).Trim()
+}
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') {
+    Fail "Versao invalida: '$AppVersion'. Use o formato major.minor.patch em version.txt."
+}
 
 $script:cmake = $null
 $script:iscc = $null
@@ -120,6 +128,7 @@ function Publish-Distribution {
 # Client
 # ---------------------------------------------------------------------------
 function New-ClientPackage {
+    Invoke-BuildTarget -Target 'VibeZUpdater' -RunningProcess 'VibeZUpdater'
     Invoke-BuildTarget -Target 'VibeZClient' -RunningProcess 'VibeZ'
 
     $deployDir = 'out/deploy/client'
@@ -143,10 +152,14 @@ function New-ClientPackage {
     )
 
     $builtExe = Join-Path $BuildDir 'Release/VibeZ.exe'
+    $builtUpdater = Join-Path $BuildDir 'Release/VibeZUpdater.exe'
     if (-not (Test-Path $builtExe)) { Fail "Binario nao encontrado: $builtExe" }
+    if (-not (Test-Path $builtUpdater)) { Fail "Atualizador nao encontrado: $builtUpdater" }
     if (-not (Test-Path 'installer/vibez.ico')) { Fail 'installer/vibez.ico ausente. Rode installer\make-icon.ps1.' }
 
     Copy-Item -Path $builtExe -Destination $deployDir -Force
+    # The in-app updater stages and runs this helper; it must travel with the app.
+    Copy-Item -Path $builtUpdater -Destination $deployDir -Force
     foreach ($dll in $runtimeDlls) {
         $source = Join-Path $vcpkgBin $dll
         if (-not (Test-Path $source)) { Fail "DLL de runtime ausente: $source" }
@@ -156,7 +169,7 @@ function New-ClientPackage {
 
     # Qt plugins live in subdirectories that QCoreApplication resolves relative
     # to the executable; missing "platforms" means the app cannot start at all.
-    $pluginDirs = @('platforms', 'styles', 'imageformats', 'iconengines', 'generic')
+    $pluginDirs = @('platforms', 'styles', 'imageformats', 'iconengines', 'generic', 'tls')
     foreach ($pluginDir in $pluginDirs) {
         $source = Join-Path $qtPlugins $pluginDir
         if (-not (Test-Path $source)) {
@@ -247,7 +260,7 @@ function Test-ClientInstaller {
             $errors.Add("instalacao silenciosa falhou (codigo $($install.ExitCode)); veja $installLog")
         } else {
             $installOk = $true
-            foreach ($relative in @('VibeZ.exe', 'opus.dll', 'Qt6Core.dll', 'platforms\qwindows.dll', 'msvcp140.dll', 'vcruntime140.dll')) {
+            foreach ($relative in @('VibeZ.exe', 'VibeZUpdater.exe', 'opus.dll', 'Qt6Core.dll', 'platforms\qwindows.dll', 'msvcp140.dll', 'vcruntime140.dll')) {
                 if (-not (Test-Path (Join-Path $testDir $relative))) { $errors.Add("falta $relative") }
             }
             foreach ($unexpected in @('VibeZServer.exe', 'vc_redist.x64.exe')) {

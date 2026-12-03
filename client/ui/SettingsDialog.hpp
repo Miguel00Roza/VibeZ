@@ -36,9 +36,19 @@ public:
 
     [[nodiscard]] AppSettings settings() const;
 
+    // Live update state shown on the "Atualizações" page while the dialog is
+    // open. MainWindow owns the UpdateService and feeds these from its signals.
+    void setUpdateStatus(const QString& text, bool busy);
+    void setUpdateAvailable(const QString& version, const QString& notes);
+    void clearUpdateAvailable();
+
 signals:
     // The user asked to reconnect so a new nickname takes effect.
     void reconnectRequested();
+    // The dialog does not touch the network itself: MainWindow runs the check
+    // and, when an update is offered, the download/install flow.
+    void checkForUpdatesRequested();
+    void installUpdateRequested();
 
 protected:
     void accept() override;
@@ -48,6 +58,7 @@ private:
     void buildAudioTab(QWidget* tab);
     void buildIdentityTab(QWidget* tab);
     void buildVideoTab(QWidget* tab);
+    void buildUpdatesTab(QWidget* tab);
     void reloadDevices();
     void saveWidgets();
     void stopTests();
@@ -87,6 +98,12 @@ private:
     QComboBox* bitrateCombo_{};
     QCheckBox* pushToTalkCheck_{};
     QKeySequenceEdit* pushToTalkKey_{};
+
+    QCheckBox* updateCheckOnStartup_{};
+    QPushButton* checkUpdatesButton_{};
+    QPushButton* installUpdateButton_{};
+    QLabel* updateStatus_{};
+    QLabel* updateNotes_{};
 
     QTimer testTimer_;
     QElapsedTimer testElapsed_;

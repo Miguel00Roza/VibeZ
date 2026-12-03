@@ -49,6 +49,15 @@ struct TraySettings {
     bool closeToTray{true};
 };
 
+struct UpdateSettings {
+    // Checks the signed GitHub release manifest a few seconds after startup.
+    // The button in the settings dialog always works.
+    bool checkOnStartup{true};
+    // Unix seconds of the last successful check, used to throttle the startup
+    // check to once a day.
+    qint64 lastCheckUtc{};
+};
+
 // Volumes are remembered per nickname, not per session id: ids are assigned by
 // the server on every connection, so they cannot identify anyone across runs.
 struct UserAudioSettings {
@@ -64,6 +73,7 @@ struct AppSettings {
     PushToTalkSettings pushToTalk;
     StageSettings stage;
     TraySettings tray;
+    UpdateSettings updates;
     QHash<QString, UserAudioSettings> userAudio; // key: nickname
     QByteArray windowGeometry;
 

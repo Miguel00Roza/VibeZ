@@ -2,6 +2,7 @@
 
 #include "client/ui/Icons.hpp"
 #include "client/ui/Theme.hpp"
+#include "VibeZVersion.hpp"
 
 #include <QApplication>
 #include <QCommandLineOption>
@@ -22,7 +23,7 @@
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("VibeZ"));
-    QApplication::setApplicationVersion(QStringLiteral("0.3.0"));
+    QApplication::setApplicationVersion(QStringLiteral(VIBEZ_VERSION_STRING));
     QApplication::setOrganizationName(QStringLiteral("VibeZ"));
 
 #ifdef _WIN32

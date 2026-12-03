@@ -3,13 +3,13 @@
 ; Build it with installer\build-installer.ps1 -Product Server, which stages the
 ; Release server deployment in out\deploy\server and passes the version in:
 ;
-;   ISCC.exe /DAppVersion=0.3.0 installer\VibeZServer.iss
+;   ISCC.exe /DAppVersion=0.4.0 installer\VibeZServer.iss
 ;
 ; The wizard writes vibez-server.ini with the two ports. The server reads that
 ; file on startup; editing it and restarting is enough to change ports later.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef DeployDir
   #define DeployDir "..\out\deploy\server"

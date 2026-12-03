@@ -10,6 +10,9 @@
 #include "client/ui/SettingsDialog.hpp"
 #include "client/ui/Theme.hpp"
 #include "client/ui/TrayController.hpp"
+#include "client/update/UpdateInstaller.hpp"
+#include "client/update/UpdateService.hpp"
+#include "VibeZVersion.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -53,6 +56,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStatusBar>
 #include <QStyle>
 #include <QStringList>
 #include <QTime>
@@ -226,6 +230,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     setWindowIcon(QIcon(vibez::ui::icons::appIcon(256)));
     setupTray();
     registerGlobalHotkeys();
+    setupUpdates();
     resize(1120, 720);
     if (!settings_.windowGeometry.isEmpty()) restoreGeometry(settings_.windowGeometry);
     setStageMode(StageModeFromName(settings_.stage.mode), false);
@@ -331,6 +336,21 @@ QWidget* MainWindow::buildConnectPage() {
     connectAudio_->setWordWrap(true);
     layout->addWidget(connectAudio_);
 
+    // Version and manual update entry point. The button text changes with the
+    // update state (check, download, restart) but stays on this page so the
+    // feature is discoverable without opening the settings dialog.
+    auto* updateRow = new QHBoxLayout;
+    updateRow->setSpacing(8);
+    versionLabel_ = new QLabel(QStringLiteral("Versão %1").arg(QStringLiteral(VIBEZ_VERSION_STRING)));
+    versionLabel_->setObjectName(QStringLiteral("hint"));
+    updateButton_ = new QPushButton(QStringLiteral("Verificar atualizações"));
+    updateButton_->setObjectName(QStringLiteral("ghostButton"));
+    updateButton_->setCursor(Qt::PointingHandCursor);
+    updateRow->addWidget(versionLabel_, 0);
+    updateRow->addStretch(1);
+    updateRow->addWidget(updateButton_, 0);
+    layout->addLayout(updateRow);
+
     auto* note = new QLabel(QStringLiteral("Sem autenticação ou TLS nesta versão. Em Configurações você escolhe o "
                                            "microfone, o alto-falante e o atalho de push-to-talk."));
     note->setObjectName(QStringLiteral("hint"));
@@ -343,6 +363,7 @@ QWidget* MainWindow::buildConnectPage() {
     connect(connectButton_, &QPushButton::clicked, this, &MainWindow::connectToServer);
     connect(nicknameEdit_, &QLineEdit::returnPressed, this, &MainWindow::connectToServer);
     connect(hostEdit_, &QLineEdit::returnPressed, this, &MainWindow::connectToServer);
+    connect(updateButton_, &QPushButton::clicked, this, &MainWindow::handleUpdateButton);
     return page;
 }
 
@@ -1884,11 +1905,62 @@ void MainWindow::restartAudio() {
 void MainWindow::openSettings() {
     vibez::ui::SettingsDialog dialog(settings_, controller_->isRunning(), this);
     bool reconnect = false;
+    bool installUpdate = false;
     connect(&dialog, &vibez::ui::SettingsDialog::reconnectRequested, this, [&reconnect] { reconnect = true; });
-    if (dialog.exec() != QDialog::Accepted) return;
+    connect(&dialog, &vibez::ui::SettingsDialog::checkForUpdatesRequested, this,
+            [this] { startUpdateCheck(true); });
+    connect(&dialog, &vibez::ui::SettingsDialog::installUpdateRequested, this,
+            [&installUpdate] { installUpdate = true; });
+
+    if (updateService_) {
+        // While the modal dialog is open the service keeps running, so its
+        // results are mirrored into the page instead of a second message box.
+        connect(updateService_, &vibez::update::UpdateService::updateAvailable, &dialog,
+                [&dialog](const QString& version, const QString& notes) {
+                    dialog.setUpdateAvailable(version, notes);
+                });
+        connect(updateService_, &vibez::update::UpdateService::upToDate, &dialog,
+                [&dialog](const QString& version) {
+                    dialog.clearUpdateAvailable();
+                    dialog.setUpdateStatus(
+                        QStringLiteral("Você já está na versão mais recente (%1).").arg(version), false);
+                });
+        connect(updateService_, &vibez::update::UpdateService::failed, &dialog,
+                [&dialog](const QString& message) {
+                    dialog.clearUpdateAvailable();
+                    dialog.setUpdateStatus(QStringLiteral("Falha ao verificar: ") + message, false);
+                });
+        // When the download completes while the dialog is open, leave the
+        // restart confirmation for the main window and turn the page's button
+        // into the install entry point instead of stacking two modals.
+        connect(updateService_, &vibez::update::UpdateService::readyToInstall, &dialog,
+                [&dialog](const QString&, const QString& version) {
+                    dialog.setUpdateAvailable(version, QString());
+                    dialog.setUpdateStatus(
+                        QStringLiteral("A atualização %1 foi baixada e conferida.").arg(version), false);
+                });
+        connect(updateService_, &vibez::update::UpdateService::stateChanged, &dialog,
+                [&dialog](const vibez::update::UpdateState state) {
+                    if (state == vibez::update::UpdateState::Checking) {
+                        dialog.setUpdateStatus(QStringLiteral("Consultando atualizações…"), true);
+                    } else if (state == vibez::update::UpdateState::Downloading) {
+                        dialog.setUpdateStatus(QStringLiteral("Baixando a atualização…"), true);
+                    }
+                });
+        seedSettingsUpdateState(dialog);
+    }
+
+    updateDialogOpen_ = true;
+    const int dialogResult = dialog.exec();
+    updateDialogOpen_ = false;
+    if (dialogResult != QDialog::Accepted) return;
 
     const vibez::ui::AppSettings previous = settings_;
     settings_ = dialog.settings();
+    // A check that finished while the dialog was open already advanced the
+    // timestamp in the window's copy; keep the newer value for the daily limit.
+    settings_.updates.lastCheckUtc =
+        std::max(settings_.updates.lastCheckUtc, previous.updates.lastCheckUtc);
     settings_.windowGeometry = saveGeometry();
     settings_.Save();
     applySettings(previous);
@@ -1896,6 +1968,19 @@ void MainWindow::openSettings() {
     if (reconnect && controller_->isRunning()) {
         appendLog(QStringLiteral("Reconectando para aplicar o novo apelido…"));
         connectToServer();
+    }
+
+    if (installUpdate && updateService_) {
+        using vibez::update::UpdateState;
+        if (updateService_->state() == UpdateState::Available) {
+            updateCheckUserInitiated_ = true;
+            updateProgress_ = -1;
+            updateService_->downloadUpdate();
+        } else if (updateService_->state() == UpdateState::Ready) {
+            promptInstallDownloadedUpdate();
+        } else {
+            startUpdateCheck(true);
+        }
     }
 }
 
@@ -2417,6 +2502,239 @@ QString MainWindow::channelName(const quint32 channelId) const {
         if (channel.id == channelId) return QString::fromStdString(channel.name);
     }
     return QStringLiteral("#%1").arg(channelId);
+}
+
+void MainWindow::setupUpdates() {
+    updateService_ = new vibez::update::UpdateService(this);
+
+    connect(updateService_, &vibez::update::UpdateService::stateChanged, this,
+            [this](vibez::update::UpdateState) { refreshUpdateButton(); });
+
+    connect(updateService_, &vibez::update::UpdateService::updateAvailable, this,
+            [this](const QString& version, const QString& notes) {
+                Q_UNUSED(notes);
+                recordUpdateCheck();
+                refreshUpdateButton();
+                const QString message = QStringLiteral("A versão %1 do VibeZ está disponível.").arg(version);
+                appendLog(message);
+                statusBar()->showMessage(message, 8000);
+                if (tray_) {
+                    tray_->notify(QStringLiteral("Atualização do VibeZ"),
+                                  message + QStringLiteral(" Use o botão na tela inicial para instalar."));
+                }
+            });
+
+    connect(updateService_, &vibez::update::UpdateService::upToDate, this,
+            [this](const QString& version) {
+                recordUpdateCheck();
+                refreshUpdateButton();
+                const bool notify = updateCheckUserInitiated_;
+                updateCheckUserInitiated_ = false;
+                statusBar()->showMessage(QStringLiteral("VibeZ atualizado (versão %1).").arg(version), 5000);
+                if (notify && !updateDialogOpen_) {
+                    QMessageBox::information(this, QStringLiteral("Atualizações"),
+                                             QStringLiteral("Você já está na versão mais recente (%1).")
+                                                 .arg(version));
+                }
+            });
+
+    connect(updateService_, &vibez::update::UpdateService::downloadProgress, this,
+            [this](const qint64 received, const qint64 total) {
+                updateProgress_ = total > 0 ? static_cast<int>(received * 100 / total) : -1;
+                refreshUpdateButton();
+            });
+
+    connect(updateService_, &vibez::update::UpdateService::readyToInstall, this,
+            [this](const QString& installerPath, const QString& version) {
+                pendingInstallerPath_ = installerPath;
+                updateCheckUserInitiated_ = false;
+                updateProgress_ = -1;
+                refreshUpdateButton();
+                appendLog(QStringLiteral("Atualização %1 baixada e conferida.").arg(version));
+                // Let the button repaint before the modal confirmation appears.
+                // While the settings dialog is open it shows the install button
+                // itself, so the prompt waits until that dialog is dismissed.
+                if (!updateDialogOpen_) {
+                    QTimer::singleShot(0, this, &MainWindow::promptInstallDownloadedUpdate);
+                }
+            });
+
+    connect(updateService_, &vibez::update::UpdateService::failed, this,
+            [this](const QString& message) {
+                const bool notify = updateCheckUserInitiated_;
+                updateCheckUserInitiated_ = false;
+                updateProgress_ = -1;
+                pendingInstallerPath_.clear();
+                refreshUpdateButton();
+                statusBar()->showMessage(QStringLiteral("Atualização: ") + message, 8000);
+                appendLog(QStringLiteral("Atualização: ") + message);
+                if (notify && !updateDialogOpen_) {
+                    QMessageBox::warning(this, QStringLiteral("Atualizações"), message);
+                } else {
+                    qWarning("VibeZ: verificacao de atualizacoes falhou: %s", qPrintable(message));
+                }
+            });
+
+    refreshUpdateButton();
+
+    // Startup check at most once a day. The flag and timestamp live in the INI,
+    // and a dev tree never contacts GitHub (the installer would replace nothing).
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const qint64 elapsed = now - settings_.updates.lastCheckUtc;
+    const bool due = settings_.updates.lastCheckUtc <= 0 || elapsed < 0 || elapsed >= 24 * 60 * 60;
+    if (settings_.updates.checkOnStartup && due && vibez::update::IsInstalledBuild()) {
+        QTimer::singleShot(8000, this, [this] { startUpdateCheck(false); });
+    }
+}
+
+void MainWindow::startUpdateCheck(const bool userInitiated) {
+    if (!updateService_ || updateService_->busy()) return;
+    if (!vibez::update::IsInstalledBuild()) {
+        if (userInitiated) {
+            QMessageBox::information(
+                this, QStringLiteral("Atualizações"),
+                QStringLiteral("As atualizações automáticas só funcionam na versão instalada do VibeZ.\n\n"
+                               "Baixe o instalador mais recente em "
+                               "https://github.com/Miguel00Roza/VibeZ/releases."));
+        }
+        return;
+    }
+    updateCheckUserInitiated_ = userInitiated;
+    updateProgress_ = -1;
+    updateService_->checkForUpdates(userInitiated);
+}
+
+void MainWindow::handleUpdateButton() {
+    if (!updateService_) return;
+    using vibez::update::UpdateState;
+    switch (updateService_->state()) {
+    case UpdateState::Available:
+        updateCheckUserInitiated_ = true;
+        updateProgress_ = -1;
+        updateService_->downloadUpdate();
+        break;
+    case UpdateState::Ready:
+        promptInstallDownloadedUpdate();
+        break;
+    case UpdateState::Checking:
+    case UpdateState::Downloading:
+        break;
+    default:
+        startUpdateCheck(true);
+        break;
+    }
+}
+
+void MainWindow::refreshUpdateButton() {
+    if (!updateButton_ || !updateService_) return;
+    using vibez::update::UpdateState;
+
+    QString text = QStringLiteral("Verificar atualizações");
+    bool enabled = true;
+    QString toolTip = QStringLiteral("Consulta as releases oficiais do VibeZ no GitHub.");
+    switch (updateService_->state()) {
+    case UpdateState::Checking:
+        text = QStringLiteral("Verificando atualizações…");
+        enabled = false;
+        break;
+    case UpdateState::UpToDate:
+        text = QStringLiteral("Verificar atualizações");
+        toolTip = QStringLiteral("Você já está na versão mais recente.");
+        break;
+    case UpdateState::Available:
+        text = QStringLiteral("Baixar atualização %1").arg(updateService_->manifest().version);
+        toolTip = QStringLiteral("Baixa e instala a nova versão automaticamente.");
+        break;
+    case UpdateState::Downloading:
+        text = updateProgress_ >= 0
+            ? QStringLiteral("Baixando atualização… %1%").arg(updateProgress_)
+            : QStringLiteral("Baixando atualização…");
+        enabled = false;
+        break;
+    case UpdateState::Ready:
+        text = QStringLiteral("Reiniciar e instalar %1").arg(updateService_->manifest().version);
+        toolTip = QStringLiteral("Fecha o VibeZ, instala a atualização e abre de novo.");
+        break;
+    case UpdateState::Failed:
+        text = QStringLiteral("Tentar atualizar novamente");
+        break;
+    case UpdateState::Idle:
+    default:
+        break;
+    }
+
+    updateButton_->setText(text);
+    updateButton_->setEnabled(enabled);
+    updateButton_->setToolTip(toolTip);
+}
+
+void MainWindow::seedSettingsUpdateState(vibez::ui::SettingsDialog& dialog) {
+    if (!updateService_) return;
+    using vibez::update::UpdateState;
+    switch (updateService_->state()) {
+    case UpdateState::Available:
+        dialog.setUpdateAvailable(updateService_->manifest().version, updateService_->manifest().notes);
+        break;
+    case UpdateState::UpToDate:
+        dialog.setUpdateStatus(
+            QStringLiteral("Você já está na versão mais recente (%1).")
+                .arg(QStringLiteral(VIBEZ_VERSION_STRING)),
+            false);
+        break;
+    case UpdateState::Checking:
+        dialog.setUpdateStatus(QStringLiteral("Consultando atualizações…"), true);
+        break;
+    case UpdateState::Downloading:
+        dialog.setUpdateStatus(QStringLiteral("Baixando a atualização…"), true);
+        break;
+    case UpdateState::Ready:
+        dialog.setUpdateStatus(
+            QStringLiteral("A atualização %1 já foi baixada; confirme a instalação na tela inicial.")
+                .arg(updateService_->manifest().version),
+            false);
+        break;
+    case UpdateState::Failed:
+        dialog.setUpdateStatus(QStringLiteral("A última verificação falhou. Tente novamente."), false);
+        break;
+    case UpdateState::Idle:
+    default:
+        dialog.setUpdateStatus(
+            QStringLiteral("Clique em verificar para consultar as releases oficiais do GitHub."), false);
+        break;
+    }
+}
+
+void MainWindow::recordUpdateCheck() {
+    settings_.updates.lastCheckUtc = QDateTime::currentSecsSinceEpoch();
+    settings_.Save();
+}
+
+void MainWindow::promptInstallDownloadedUpdate() {
+    if (pendingInstallerPath_.isEmpty() || !updateService_) {
+        startUpdateCheck(true);
+        return;
+    }
+    const QString version = updateService_->manifest().version;
+    const QMessageBox::StandardButton answer = QMessageBox::question(
+        this, QStringLiteral("Atualização pronta"),
+        QStringLiteral("O VibeZ %1 foi baixado e a assinatura foi conferida.\n\n"
+                       "O programa vai fechar para instalar em silêncio e abrir de novo. Instalar agora?")
+            .arg(version),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+    if (answer != QMessageBox::Yes) {
+        statusBar()->showMessage(
+            QStringLiteral("Atualização baixada. Use o botão da tela inicial para instalar."), 10000);
+        return;
+    }
+
+    QString error;
+    if (!vibez::update::LaunchUpdater(pendingInstallerPath_, version, error)) {
+        QMessageBox::critical(this, QStringLiteral("Atualização"),
+                              QStringLiteral("Não foi possível iniciar o atualizador:\n") + error);
+        return;
+    }
+    appendLog(QStringLiteral("Instalando a atualização %1; o VibeZ vai reabrir.").arg(version));
+    quitApplication();
 }
 
 void MainWindow::setupTray() {

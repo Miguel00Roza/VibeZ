@@ -38,6 +38,8 @@ void TestDefaultsWhenTheFileIsMissing() {
     CHECK(settings.pushToTalk.shortcut == QStringLiteral("Ctrl+Space"));
     CHECK(settings.stage.mode == QStringLiteral("fit"));
     CHECK(settings.tray.closeToTray);
+    CHECK(settings.updates.checkOnStartup);
+    CHECK(settings.updates.lastCheckUtc == 0);
     CHECK(settings.userAudio.isEmpty());
 }
 
@@ -65,6 +67,8 @@ void TestRoundTrip() {
     written.pushToTalk.shortcut = QStringLiteral("Ctrl+Alt+V");
     written.stage.mode = QStringLiteral("fill");
     written.tray.closeToTray = false;
+    written.updates.checkOnStartup = false;
+    written.updates.lastCheckUtc = 1767225600;
     vibez::ui::UserAudioSettings ana;
     ana.voiceVolume = 135;
     ana.screenVolume = 40;
@@ -100,6 +104,8 @@ void TestRoundTrip() {
     CHECK(loaded.pushToTalk.shortcut == QStringLiteral("Ctrl+Alt+V"));
     CHECK(loaded.stage.mode == QStringLiteral("fill"));
     CHECK(!loaded.tray.closeToTray);
+    CHECK(!loaded.updates.checkOnStartup);
+    CHECK(loaded.updates.lastCheckUtc == 1767225600);
     CHECK(loaded.userAudio.size() == 2);
     const auto loadedAna = loaded.userAudio.constFind(QStringLiteral("Ana"));
     CHECK(loadedAna != loaded.userAudio.constEnd());

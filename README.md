@@ -23,9 +23,10 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 - `VibeZServer.exe`: servidor TCP/UDP, com canal `Lobby`, criação/remoção de canais, entrada/saída, mute e estado de compartilhamento.
 - Servidor headless também compila e roda em Linux/Alpine e em Docker, com os mesmos canais, relay UDP e visualizador web. O cliente gráfico e o áudio WASAPI continuam exclusivos do Windows.
 - `VibeZ.exe`: cliente com interface gráfica Qt 6 (Widgets). Permite conectar, criar/entrar em canais, ver participantes e níveis de voz, mutar o microfone, ajustar o volume de voz e o volume do som da tela de cada participante, compartilhar a tela com o som do computador, pedir keyframe e reiniciar o áudio sem desconectar.
-- **Configurações** (`Ctrl+,`): diálogo com seções Áudio, Identidade e Vídeo — escolha de microfone e alto-falante, teste de microfone com medidor de nível, teste de tom na saída, ganho do microfone (0–200%), volume de quem fala, apelido/servidor/porta padrão, qualidade do vídeo e push-to-talk. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini` e vale na próxima abertura.
+- **Configurações** (`Ctrl+,`): diálogo com seções Áudio, Identidade, Vídeo e Atualizações — escolha de microfone e alto-falante, teste de microfone com medidor de nível, teste de tom na saída, ganho do microfone (0–200%), volume de quem fala, apelido/servidor/porta padrão, qualidade do vídeo, push-to-talk e verificação de atualizações. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini` e vale na próxima abertura.
 - **Bandeja do Windows**: fechar a janela durante uma chamada só a esconde — a sessão, o áudio e o push-to-talk continuam ativos. O ícone da bandeja fica cinza e cortado quando o microfone está mudo, abre a janela com um clique e oferece **Abrir**, **Microfone**, **Ensurdecer**, **Fechar para a bandeja** (ligado por padrão) e **Sair** (a saída de verdade). Notificações nativas avisam quando alguém entra, sai ou começa a compartilhar, e quando a conexão cai, desde que a janela não esteja em foco.
 - **Atalhos globais**: `Ctrl+Shift+M` alterna o microfone e `Ctrl+Shift+D` alterna o ensurdecer, mesmo com a janela escondida na bandeja. Ensurdecer silencia todo o áudio recebido no próprio cliente (sem avisar o servidor) e muta o microfone junto, como no Discord; ao desensurdecer, o microfone volta apenas se ele estava ativo antes. Se outro programa já usa a combinação, o cliente avisa no registro e segue sem aquele atalho.
+- **Atualizações automáticas**: a versão instalada consulta as releases oficiais no GitHub (no máximo uma vez por dia, se a opção estiver ligada), avisa na bandeja e oferece **Baixar atualização** na tela inicial. O download é conferido com SHA-256 e uma assinatura ECDSA P-256 antes de qualquer execução; o cliente fecha, o instalador roda em silêncio com `/VERYSILENT` e o `VibeZUpdater.exe` reabre o VibeZ já atualizado. A versão atual também aparece no rodapé da tela de conexão, que traz o botão **Verificar atualizações**.
 - **Reconexão com memória**: se a conexão cair, o cliente tenta voltar com backoff exponencial e jitter (0,5 s → 5 s), mostra uma faixa âmbar no topo com o número da tentativa e, ao reconectar, republica mute e compartilhamento e **reentra no canal** em que você estava. O chat continua com o histórico local, então nem a conversa some.
 - **Áudio que se recupera sozinho**: um vigia de 2 em 2 segundos percebe quando o microfone ou a saída param de funcionar (headset desconectado, por exemplo), dá alguns segundos para o WASAPI se recuperar e então recria as streams — até quatro tentativas, avisando no registro e por notificação. Trocar o dispositivo padrão do Windows no meio da chamada também move o áudio para o novo endpoint sem derrubar a sessão.
 - **Chat com memória**: as mensagens ficam guardadas por servidor e canal em `%APPDATA%\VibeZ\history\*.jsonl`, sobrevivem a reinícios e carregam as últimas 200 ao entrar no canal (teto de 1 MiB / 400 linhas por arquivo, com descarte das mais antigas). Mensagens seguidas da mesma pessoa em até 5 minutos são agrupadas, `@apelido` destaca a mensagem e a aba **Chat** ganha um contador quando chega algo com a janela fora de foco. Enter envia, Shift+Enter quebra a linha, e o botão direito no histórico oferece **Limpar conversa deste canal**.
@@ -38,7 +39,7 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 - Visualizador no navegador: o próprio servidor reutiliza os fragmentos de vídeo já retransmitidos e publica a tela compartilhada em uma página web, sem instalar nada no PC ou no celular. A página tem seletor de quem está compartilhando, acompanhamento automático do compartilhamento mais recente, status ao vivo, FPS, tela cheia, download do quadro atual, reconexão automática e **som do computador** com botão de ativar/desativar e volume próprio.
 - Cliente sem bloqueio: `ClientSession` compartilha rede, áudio e vídeo entre a GUI e o console; a interface apenas consulta eventos e níveis por um timer de 20 ms.
 - Reconexão automática com backoff exponencial e jitter, contador de tentativas exposto à interface e reentrada automática no canal.
-- Testes de protocolo, áudio, dispositivos WASAPI reais, integração do servidor, rede, voz, reconexão, chat (histórico e compositor), configurações (arquivo e diálogo) e visualizador web (vídeo e som) sobre o transporte via CTest.
+- Testes de protocolo, áudio, dispositivos WASAPI reais, integração do servidor, rede, voz, reconexão, chat (histórico e compositor), configurações (arquivo e diálogo), atualizações (versão, manifesto, assinatura e download) e visualizador web (vídeo e som) sobre o transporte via CTest.
 
 Ainda não há autenticação por senha, TLS/DTLS nem criptografia. A ausência de autenticação é uma **decisão de projeto**: o acesso é aberto por apelido, sem conta e sem token — quem alcança a porta TCP/UDP do servidor entra. Se um dia for necessário restringir o acesso, o caminho previsto é uma senha única opcional do servidor, e não cadastro por usuário. O vídeo usa JPEG sobre UDP (sem codec diferencial) e o relay de mídia é via servidor; não há conexão P2P nem fallback STUN/TURN. Para uso fora da LAN, hospede o servidor em uma máquina acessível publicamente e libere **a mesma porta TCP e UDP**; CGNAT pode impedir conexões de entrada.
 
@@ -136,10 +137,10 @@ Cada execução compila o alvo em Release, monta um *staging* limpo (`out/deploy
 
 | Produto | Instalador | Conteúdo |
 |---|---|---|
-| Cliente | `VibeZ-Setup-<versão>.exe` | `VibeZ.exe`, Qt 6 + plugins, `opus.dll`, runtime C++ app-local |
+| Cliente | `VibeZ-Setup-<versão>.exe` | `VibeZ.exe`, `VibeZUpdater.exe`, Qt 6 + plugins, `opus.dll`, runtime C++ app-local |
 | Servidor | `VibeZServer-Setup-<versão>.exe` | `VibeZServer.exe`, `opus.dll`, runtime C++ app-local, `vibez-server.ini` |
 
-Os dois são **por usuário, sem UAC**: instalam em `%LOCALAPPDATA%\Programs\VibeZ` e `%LOCALAPPDATA%\Programs\VibeZ Server`, criam atalhos no Menu Iniciar (e opcionalmente na área de trabalho), usam ícone próprio e oferecem português do Brasil e inglês. A versão sai de `-AppVersion` (padrão `0.3.0`); `-TestInstall` faz instalação silenciosa em pasta temporária, checagem dos arquivos, inicialização real do executável e desinstalação.
+Os dois são **por usuário, sem UAC**: instalam em `%LOCALAPPDATA%\Programs\VibeZ` e `%LOCALAPPDATA%\Programs\VibeZ Server`, criam atalhos no Menu Iniciar (e opcionalmente na área de trabalho), usam ícone próprio e oferecem português do Brasil e inglês. A versão sai de `version.txt` (formato `major.minor.patch`) e pode ser sobreposta com `-AppVersion`; `-TestInstall` faz instalação silenciosa em pasta temporária, checagem dos arquivos, inicialização real do executável e desinstalação.
 
 Além de `out/installer/`, cada build copia o resultado para `dist/` — a pasta versionada de onde saem os links de download acima — e apaga a versão anterior do mesmo produto. Use `-NoDist` para gerar só em `out/installer/`. Ao publicar uma versão nova, atualize a tabela de download no topo do README.
 
@@ -150,6 +151,25 @@ O instalador do servidor tem uma página extra para escolher **a porta do app** 
 ```
 
 O ícone é gerado por `installer\make-icon.ps1` (variantes `app` e `server`) e usado tanto pelos instaladores quanto pelos recursos embutidos em `VibeZ.exe` e `VibeZServer.exe`.
+
+## Atualizações automáticas (cliente)
+
+O cliente instalado consulta `https://github.com/Miguel00Roza/VibeZ/releases/latest/download/update-manifest.json` — sem a API do GitHub, portanto sem limite de requisições. O botão **Verificar atualizações** fica no rodapé da tela de conexão e na seção **Atualizações** das configurações; a verificação automática do início é opcional, roda no máximo uma vez a cada 24 h e nunca aparece quando o cliente está rodando direto da pasta de build.
+
+O manifesto (JSON) descreve a versão, as notas e o instalador (nome, tamanho e SHA-256). Ele é baixado junto com `update-manifest.json.sig` e só é aceito se a assinatura **ECDSA P-256** conferir com a chave pública compilada em `client/update/UpdatePublicKey.hpp`. Depois disso o instalador é baixado para `%LOCALAPPDATA%\VibeZ\updates\<versão>`, tem o tamanho e o SHA-256 conferidos, e só então o `VibeZUpdater.exe` é iniciado. Esse helper mínimo (Win32, sem Qt) espera o VibeZ fechar, roda o instalador com `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-` preservando as preferências do usuário, e reabre o `VibeZ.exe`.
+
+Para publicar uma versão:
+
+```powershell
+# 1. Atualize version.txt (ex.: 0.4.1) e compile/teste normalmente.
+# 2. Gere o instalador, o manifesto e a assinatura.
+powershell -ExecutionPolicy Bypass -File installer\publish-release.ps1 -Notes "Correções de áudio."
+
+# 3. Publique no GitHub (gh autenticado) — a release precisa ser a "Latest".
+powershell -ExecutionPolicy Bypass -File installer\publish-release.ps1 -Notes "Correções de áudio." -Publish
+```
+
+A chave privada fica **fora do repositório**, em `%USERPROFILE%\.vibez\update-signing.pem` (ou no caminho de `VIBEZ_UPDATE_SIGNING_KEY`). Faça backup offline: sem ela não é possível assinar atualizações para os clientes já instalados. Para rotacionar, rode `installer\new-signing-key.ps1 -Force -UpdateHeader`, gere e publique um instalador novo, e lembre que clientes antigos só aceitarão a nova chave depois de instalarem essa versão.
 
 ## Interface do cliente
 
@@ -173,13 +193,14 @@ No painel do usuário, o microfone e o fone ficam lado a lado: **microfone** é 
 
 ## Configurações do cliente
 
-Abra pelo ícone de engrenagem no painel do usuário (na sala), pelo botão **Configurações de áudio** na tela de conexão, ou com `Ctrl+,`. O diálogo tem três seções:
+Abra pelo ícone de engrenagem no painel do usuário (na sala), pelo botão **Configurações de áudio** na tela de conexão, ou com `Ctrl+,`. O diálogo tem quatro seções:
 
 | Aba | O que ajusta |
 |---|---|
 | **Áudio** | microfone e alto-falante (com “padrão do Windows” automático), teste de microfone com medidor de nível, tom de teste na saída, ganho do microfone (0–200%), volume de quem fala (0–100%) e “compartilhar o som do computador” |
 | **Identidade** | apelido (1–32 bytes), servidor e porta padrão usados na tela de conexão |
 | **Vídeo** | FPS (1–30), qualidade do JPEG (10–95%), largura máxima e bitrate do compartilhamento, além do push-to-talk |
+| **Atualizações** | versão instalada, “verificar ao iniciar” e **Verificar agora**; quando há uma versão nova, oferece **Baixar e instalar** |
 
 - **Teste de microfone**: abre o dispositivo escolhido por até 12 segundos e mostra o nível no medidor. Se o dispositivo não abrir, o diálogo explica o erro em vez de falhar em silêncio.
 - **Teste de alto-falante**: toca um tom curto de 440 Hz na saída escolhida.
@@ -212,6 +233,9 @@ shortcut=Ctrl+Space
 mode=fit              ; fit, fill ou actual
 [tray]
 closeToTray=true      ; fechar na chamada esconde a janela
+[update]
+checkOnStartup=true   ; consulta o GitHub no maximo uma vez por dia
+lastCheckUtc=0        ; preenchido pelo cliente
 [userAudio]
 profiles=...          ; volumes/mudo por apelido, em base64 de um JSON
 ```
@@ -224,6 +248,7 @@ O cliente lembra o que você ajustou, sem precisar reconfigurar a cada chamada:
 - **Áudio por participante**: volume de voz, volume da tela e "Silenciar para mim" são guardados por *apelido*, não por id de sessão (o servidor distribui ids novos a cada conexão). Quem entra com o mesmo apelido volta com os mesmos ajustes.
 - **Bandeja**: o menu do ícone tem **Fechar para a bandeja**; desmarcado, o X encerra o cliente mesmo durante uma chamada. A escolha é salva na hora.
 - **Chat**: o histórico fica em `%APPDATA%\VibeZ\history\`, separado do `VibeZ.ini`. Apagar um arquivo remove só a conversa daquele canal; o menu de contexto do chat faz o mesmo pela interface.
+- **Atualizações**: **verificar ao iniciar** pode ser desligado na seção Atualizações; o botão manual continua funcionando. `lastCheckUtc` é só o carimbo da última consulta bem-sucedida (para o limite de 24 h).
 
 O arquivo é reescrito inteiro a cada gravação, então apelidos esquecidos não se acumulam. Como ele é recriado a partir das configurações conhecidas, edições manuais de chaves que o cliente não usa desaparecem na próxima gravação. O histórico de chat é local e nunca é enviado ao servidor: cada participante guarda apenas o que viu.
 
