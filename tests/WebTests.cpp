@@ -447,6 +447,14 @@ void TestHttpServer() {
     CHECK(page.find("stream.mjpeg") != std::string::npos);
     CHECK(page.find("Ativar som") != std::string::npos);
     CHECK(page.find("/audio.pcm") != std::string::npos);
+    // Picture-in-picture: the Document PiP path and the canvas/video fallback
+    // both have to survive in the embedded page.
+    CHECK(page.find("Picture-in-picture") != std::string::npos);
+    CHECK(page.find("documentPictureInPicture") != std::string::npos);
+    CHECK(page.find("requestPictureInPicture") != std::string::npos);
+    // The viewer must fill the stage and must not show the raw FPS counter.
+    CHECK(page.find("object-fit: contain") != std::string::npos);
+    CHECK(page.find(" fps") == std::string::npos);
 
     const auto head = RawRequest(port, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
     CHECK(StatusCode(head) == 200);
