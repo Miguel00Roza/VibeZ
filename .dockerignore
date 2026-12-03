@@ -1,0 +1,25 @@
+# Build outputs and caches
+build/
+out/
+dist/
+vcpkg_installed/
+.cache/
+
+# Version control and editor state
+.git/
+.gitignore
+.vs/
+.idea/
+.vscode/
+
+# Client, installer and reference assets are not part of the server image
+client/
+installer/
+docs/
+assets/
+
+# Local configuration and logs
+*.ini
+!docker/vibez-server.ini
+*.log
+*.pdb

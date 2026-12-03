@@ -24,9 +24,9 @@ struct WebServerConfig {
 //   GET /snapshot.jpg        latest frame (fallback for browsers without MJPEG)
 //   GET /audio.pcm           shared-computer sound as raw PCM16/48 kHz/mono
 //
-// WSAStartup must already have been called. The server runs one accept thread
-// and one thread per connection; slow viewers are disconnected instead of
-// blocking the relay loop.
+// The network runtime must already be initialized (Server::Run does that). The
+// server runs one accept thread and one thread per connection; slow viewers are
+// disconnected instead of blocking the relay loop.
 class WebServer {
 public:
     explicit WebServer(std::shared_ptr<ScreenStreamHub> hub, std::shared_ptr<SystemAudioHub> audio);

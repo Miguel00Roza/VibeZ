@@ -1458,8 +1458,50 @@ void MainWindow::toggleSharing(const bool sharing) {
         bitrate->addItem(QStringLiteral("12 Mbps — alta qualidade"), 12);
         bitrate->addItem(QStringLiteral("20 Mbps — rede local rápida"), 20);
         bitrate->setCurrentIndex(bitrate->findData(shareBitrateMbps_));
+        // Source picker: monitors first (the usual case), then the visible
+        // windows. The list is a snapshot taken while the dialog opens; a window
+        // that closes later ends the share with a clear message.
+        QVector<vibez::capture::Source> sources;
+        QStringList sourceLabels;
+        for (const auto& monitor : vibez::capture::ListMonitors()) {
+            vibez::capture::Source source;
+            source.kind = vibez::capture::Source::Kind::Monitor;
+            source.monitorIndex = monitor.index;
+            sources.append(source);
+            sourceLabels.append(monitor.label);
+        }
+        for (const auto& window : vibez::capture::ListWindows()) {
+            if (sourceLabels.size() >= 64) break;
+            vibez::capture::Source source;
+            source.kind = vibez::capture::Source::Kind::Window;
+            source.window = window.handle;
+            sources.append(source);
+            sourceLabels.append(window.process.isEmpty()
+                                   ? QStringLiteral("Janela — %1").arg(window.title)
+                                   : QStringLiteral("Janela — %1 (%2)").arg(window.title, window.process));
+        }
+        auto* sourceBox = new QComboBox(&settings);
+        sourceBox->addItems(sourceLabels);
+        if (!sources.isEmpty()) {
+            // Preselect the same monitor the user shared last time.
+            for (int index = 0; index < sources.size(); ++index) {
+                const auto& source = sources.at(index);
+                if (source.kind != shareSource_.kind) continue;
+                if (source.kind == vibez::capture::Source::Kind::Monitor &&
+                    source.monitorIndex == shareSource_.monitorIndex) {
+                    sourceBox->setCurrentIndex(index);
+                    break;
+                }
+                if (source.kind == vibez::capture::Source::Kind::Window &&
+                    source.window == shareSource_.window) {
+                    sourceBox->setCurrentIndex(index);
+                    break;
+                }
+            }
+        }
         auto* systemAudio = new QCheckBox(QStringLiteral("Compartilhar o som do computador"), &settings);
         systemAudio->setChecked(shareSystemAudio_);
+        form->addRow(QStringLiteral("Fonte:"), sourceBox);
         form->addRow(QStringLiteral("Fluidez:"), fps);
         form->addRow(QStringLiteral("Qualidade:"), quality);
         form->addRow(QStringLiteral("Resolução máxima:"), resolution);
@@ -1490,40 +1532,60 @@ void MainWindow::toggleSharing(const bool sharing) {
         shareEncodeScale_ = 1.0;
         shareFrameBytes_ = 0;
 
-        const auto screens = QGuiApplication::screens();
-        if (screens.empty()) {
+        if (sources.isEmpty() || sourceBox->currentIndex() < 0) {
+            appendLog(QStringLiteral("Nenhuma fonte disponível para compartilhar."));
             const QSignalBlocker blocker(shareButton_);
             shareButton_->setChecked(false);
             return;
         }
-        QScreen* screen = screens.front();
-        if (screens.size() > 1) {
-            QStringList choices;
-            for (int index = 0; index < screens.size(); ++index) {
-                const QSize screenSize = screens.at(index)->size();
-                choices.append(QStringLiteral("Tela %1 — %2 (%3×%4)")
-                    .arg(index + 1).arg(screens.at(index)->name()).arg(screenSize.width()).arg(screenSize.height()));
+        shareSource_ = sources.value(sourceBox->currentIndex());
+        sharedScreen_ = nullptr;
+
+        QString captureError;
+        const bool wgc = screenCapture_.Start(shareSource_, shareFps_, captureError);
+        QSize size;
+        if (wgc) {
+            size = vibez::capture::SourceSize(shareSource_);
+            appendLog(QStringLiteral("Compartilhando %1 · captura pelo Windows Graphics Capture.")
+                          .arg(vibez::capture::DescribeSource(shareSource_)));
+        } else if (shareSource_.kind == vibez::capture::Source::Kind::Monitor) {
+            // GDI fallback: old Windows builds (or a machine where the capture
+            // feature policy blocks WGC) keep sharing exactly as before.
+            QScreen* screen = nullptr;
+            const auto monitors = vibez::capture::ListMonitors();
+            for (const auto& monitor : monitors) {
+                if (monitor.index != shareSource_.monitorIndex) continue;
+                for (QScreen* candidate : QGuiApplication::screens()) {
+                    if (candidate->name() == monitor.deviceName) {
+                        screen = candidate;
+                        break;
+                    }
+                }
+                break;
             }
-            bool accepted = false;
-            const QString selected = QInputDialog::getItem(this, QStringLiteral("Compartilhar tela"),
-                QStringLiteral("Escolha a tela:"), choices, 0, false, &accepted);
-            if (!accepted) {
+            if (screen == nullptr) screen = QGuiApplication::primaryScreen();
+            if (screen == nullptr) {
+                appendLog(QStringLiteral("Nenhuma tela disponível para compartilhar."));
                 const QSignalBlocker blocker(shareButton_);
                 shareButton_->setChecked(false);
                 return;
             }
-            screen = screens.at(choices.indexOf(selected));
-        }
-        if (!screen) {
-            appendLog(QStringLiteral("Nenhuma tela disponível para compartilhar."));
+            sharedScreen_ = screen;
+            size = screen->size();
+            appendLog(QStringLiteral("Captura pela tela %1 (%2); Windows Graphics Capture indisponível: %3")
+                          .arg(screen->name(), QStringLiteral("GDI"), captureError));
+        } else {
+            appendLog(QStringLiteral("Não foi possível capturar essa janela: %1").arg(captureError));
             const QSignalBlocker blocker(shareButton_);
             shareButton_->setChecked(false);
             return;
         }
-        const QSize size = screen->size();
+        if (size.isEmpty()) size = QGuiApplication::primaryScreen()->size();
         QString audioError;
         if (!controller_->setSystemAudioEnabled(shareSystemAudio_, audioError)) {
             appendLog(QStringLiteral("Não foi possível capturar o som do computador: ") + audioError);
+            screenCapture_.Stop();
+            sharedScreen_ = nullptr;
             const QSignalBlocker blocker(shareButton_);
             shareButton_->setChecked(false);
             return;
@@ -1531,23 +1593,24 @@ void MainWindow::toggleSharing(const bool sharing) {
         if (!controller_->setSharing(true, static_cast<quint16>(size.width()), static_cast<quint16>(size.height()))) {
             QString ignored;
             controller_->setSystemAudioEnabled(false, ignored);
+            screenCapture_.Stop();
+            sharedScreen_ = nullptr;
             appendLog(QStringLiteral("Não foi possível anunciar o compartilhamento."));
             const QSignalBlocker blocker(shareButton_);
             shareButton_->setChecked(false);
             return;
         }
-        sharedScreen_ = screen;
         sharing_ = true;
         forceKeyframe_ = true;
         shareWidth_ = static_cast<quint16>(size.width());
         shareHeight_ = static_cast<quint16>(size.height());
-        shareTimer_->start(1000 / shareFps_);
-        appendLog(QStringLiteral("Compartilhando tela em %1×%2.")
+        shareTimer_->start(std::max(1, 1000 / std::max(1, shareFps_)));
+        appendLog(QStringLiteral("Transmitindo em %1×%2 a %3 FPS.")
                       .arg(size.width())
-                      .arg(size.height()));
+                      .arg(size.height())
+                      .arg(shareFps_));
     } else {
-        shareTimer_->stop();
-        sharedScreen_ = nullptr;
+        releaseCapture();
         shareWidth_ = 0;
         shareHeight_ = 0;
         QString ignored;
@@ -1560,10 +1623,38 @@ void MainWindow::toggleSharing(const bool sharing) {
     refreshShareButtons();
 }
 
+// Stops the pacer and the capture backend. The announced sharing state and
+// `sharing_` stay as they are, because callers reach here from paths that
+// already reset them (or that only want the devices released).
+void MainWindow::releaseCapture() {
+    if (shareTimer_) shareTimer_->stop();
+    screenCapture_.Stop();
+    sharedScreen_ = nullptr;
+}
+
 void MainWindow::captureScreenFrame() {
-    if (!sharing_ || !sharedScreen_ || !controller_->isRunning()) return;
-    QImage image = sharedScreen_->grabWindow(0).toImage();
-    if (image.isNull()) return;
+    if (!sharing_ || !controller_->isRunning()) return;
+
+    // The shared window can be closed and the display can change; both end the
+    // capture on its own. Stop cleanly and tell the user instead of silently
+    // freezing the last frame.
+    QString failure;
+    if (screenCapture_.takeFailure(failure)) {
+        appendLog(QStringLiteral("Compartilhamento interrompido: %1.").arg(failure));
+        const QSignalBlocker blocker(shareButton_);
+        shareButton_->setChecked(false);
+        toggleSharing(false);
+        return;
+    }
+
+    QImage image;
+    if (screenCapture_.running()) {
+        if (!screenCapture_.TakeLatest(image)) return;
+    } else {
+        if (sharedScreen_ == nullptr) return;
+        image = sharedScreen_->grabWindow(0).toImage();
+        if (image.isNull()) return;
+    }
     if (shareMaxWidth_ > 0 && image.width() > shareMaxWidth_) {
         image = image.scaledToWidth(shareMaxWidth_, Qt::SmoothTransformation);
     }
@@ -2279,6 +2370,7 @@ void MainWindow::showRoomPage() {
 
 void MainWindow::clearRoom() {
     if (shareTimer_) shareTimer_->stop();
+    screenCapture_.Stop();
     sharedScreen_ = nullptr;
     forceKeyframe_ = false;
     channelList_->clear();
@@ -2396,6 +2488,7 @@ void MainWindow::quitApplication() {
     quitting_ = true;
     settings_.windowGeometry = saveGeometry();
     settings_.Save();
+    releaseCapture();
     unregisterPushToTalkHotkey();
     unregisterGlobalHotkeys();
     controller_->stop();
@@ -2420,7 +2513,6 @@ void MainWindow::changeEvent(QEvent* event) {
 void MainWindow::closeEvent(QCloseEvent* event) {
     settings_.windowGeometry = saveGeometry();
     settings_.Save();
-
     if (!quitting_ && tray_ && inRoom_ && settings_.tray.closeToTray) {
         // Closing while in a call hides the window instead of ending the
         // session; the tray menu keeps "Sair" as the real exit.
@@ -2436,6 +2528,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 
     if (!quitting_) {
         quitting_ = true;
+        releaseCapture();
         unregisterPushToTalkHotkey();
         unregisterGlobalHotkeys();
         controller_->stop();

@@ -1,0 +1,252 @@
+#include "common/net/SocketCompat.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+
+#ifndef _WIN32
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
+
+namespace vibez::net {
+
+SocketRuntime::SocketRuntime() {
+#ifdef _WIN32
+    WSADATA data{};
+    ok_ = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+#else
+    // A browser can disappear while the web viewer is writing a frame. Without
+    // this, the next write would raise SIGPIPE and terminate the whole server.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
+SocketRuntime::~SocketRuntime() {
+#ifdef _WIN32
+    if (ok_) WSACleanup();
+#endif
+}
+
+void CloseSocket(const SocketHandle socket) noexcept {
+#ifdef _WIN32
+    closesocket(socket);
+#else
+    ::close(socket);
+#endif
+}
+
+void ShutdownBoth(const SocketHandle socket) noexcept {
+#ifdef _WIN32
+    ::shutdown(socket, SD_BOTH);
+#else
+    ::shutdown(socket, SHUT_RDWR);
+#endif
+}
+
+int LastSocketError() noexcept {
+#ifdef _WIN32
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+bool IsWouldBlock(const int error) noexcept {
+#ifdef _WIN32
+    return error == WSAEWOULDBLOCK;
+#else
+    return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+bool IsMessageTooLarge(const int error) noexcept {
+#ifdef _WIN32
+    return error == WSAEMSGSIZE;
+#else
+    return error == EMSGSIZE;
+#endif
+}
+
+bool IsConnectionReset(const int error) noexcept {
+#ifdef _WIN32
+    return error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENOTCONN;
+#else
+    return error == ECONNRESET || error == ECONNABORTED || error == ENOTCONN || error == EPIPE;
+#endif
+}
+
+int SendFlags() noexcept {
+#ifdef _WIN32
+    return 0;
+#else
+    return MSG_NOSIGNAL;
+#endif
+}
+
+int SendBytes(const SocketHandle socket, const void* data, const std::size_t size, const int flags) noexcept {
+#ifdef _WIN32
+    return ::send(socket, static_cast<const char*>(data), static_cast<int>(size), flags);
+#else
+    const auto result = ::send(socket, data, size, flags);
+    return result < 0 ? kSocketError : static_cast<int>(result);
+#endif
+}
+
+int RecvBytes(const SocketHandle socket, void* data, const std::size_t size, const int flags) noexcept {
+#ifdef _WIN32
+    return ::recv(socket, static_cast<char*>(data), static_cast<int>(size), flags);
+#else
+    const auto result = ::recv(socket, data, size, flags);
+    return result < 0 ? kSocketError : static_cast<int>(result);
+#endif
+}
+
+int SendToBytes(const SocketHandle socket, const void* data, const std::size_t size, const int flags,
+                const sockaddr* to, const SocketLength toLength) noexcept {
+#ifdef _WIN32
+    return ::sendto(socket, static_cast<const char*>(data), static_cast<int>(size), flags, to, toLength);
+#else
+    const auto result = ::sendto(socket, data, size, flags, to, toLength);
+    return result < 0 ? kSocketError : static_cast<int>(result);
+#endif
+}
+
+int RecvFromBytes(const SocketHandle socket, void* data, const std::size_t size, const int flags,
+                  sockaddr* from, SocketLength* fromLength) noexcept {
+#ifdef _WIN32
+    return ::recvfrom(socket, static_cast<char*>(data), static_cast<int>(size), flags, from, fromLength);
+#else
+    const auto result = ::recvfrom(socket, data, size, flags, from, fromLength);
+    return result < 0 ? kSocketError : static_cast<int>(result);
+#endif
+}
+
+int SelectReadable(const SocketHandle socket, const int timeoutMs) noexcept {
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(socket, &readable);
+    return SelectReadableSet(&readable, socket, timeoutMs);
+}
+
+int SelectReadableSet(fd_set* set, const SocketHandle highestSocket, const int timeoutMs) noexcept {
+    timeval timeout{};
+    timeval* timeoutPointer = nullptr;
+    if (timeoutMs >= 0) {
+        timeout.tv_sec = timeoutMs / 1000;
+        timeout.tv_usec = (timeoutMs % 1000) * 1000;
+        timeoutPointer = &timeout;
+    }
+#ifdef _WIN32
+    (void)highestSocket;
+    return ::select(0, set, nullptr, nullptr, timeoutPointer);
+#else
+    const int highest = highestSocket == kInvalidSocket ? 0 : static_cast<int>(highestSocket) + 1;
+    return ::select(highest, set, nullptr, nullptr, timeoutPointer);
+#endif
+}
+
+bool SetRecvTimeout(const SocketHandle socket, const int milliseconds) noexcept {
+#ifdef _WIN32
+    const DWORD timeout = static_cast<DWORD>(milliseconds);
+    return ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
+                        reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != SOCKET_ERROR;
+#else
+    const timeval timeout{milliseconds / 1000, (milliseconds % 1000) * 1000};
+    return ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0;
+#endif
+}
+
+bool SetSendTimeout(const SocketHandle socket, const int milliseconds) noexcept {
+#ifdef _WIN32
+    const DWORD timeout = static_cast<DWORD>(milliseconds);
+    return ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
+                        reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != SOCKET_ERROR;
+#else
+    const timeval timeout{milliseconds / 1000, (milliseconds % 1000) * 1000};
+    return ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+#endif
+}
+
+bool SetSockOptInt(const SocketHandle socket, const int level, const int option, const int value) noexcept {
+    return ::setsockopt(socket, level, option,
+                        reinterpret_cast<const char*>(&value), sizeof(value)) != kSocketError;
+}
+
+bool SetReuseAddress(const SocketHandle socket) noexcept {
+#ifdef _WIN32
+    const BOOL reuse = TRUE;
+    return ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR,
+                        reinterpret_cast<const char*>(&reuse), sizeof(reuse)) != SOCKET_ERROR;
+#else
+    const int reuse = 1;
+    return ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0;
+#endif
+}
+
+bool ParseIPv4(const std::string& text, in_addr& address) noexcept {
+#ifdef _WIN32
+    return ::InetPtonA(AF_INET, text.c_str(), &address) == 1;
+#else
+    return ::inet_pton(AF_INET, text.c_str(), &address) == 1;
+#endif
+}
+
+std::vector<std::string> LocalIpv4Addresses() {
+    std::vector<std::string> addresses;
+
+#ifdef _WIN32
+    ULONG bufferSize{};
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &bufferSize) != ERROR_BUFFER_OVERFLOW) {
+        return addresses;
+    }
+
+    std::vector<unsigned char> buffer(bufferSize);
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &bufferSize) != NO_ERROR) {
+        return addresses;
+    }
+
+    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
+            const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
+            if (address == nullptr || address->sin_family != AF_INET ||
+                address->sin_addr.s_addr == htonl(INADDR_ANY) ||
+                address->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+                continue;
+            }
+            char text[INET_ADDRSTRLEN]{};
+            if (InetNtopA(AF_INET, &address->sin_addr, text, static_cast<DWORD>(sizeof(text))) != nullptr) {
+                addresses.emplace_back(text);
+            }
+        }
+    }
+#else
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) != 0) return addresses;
+
+    for (auto* entry = list; entry != nullptr; entry = entry->ifa_next) {
+        if (entry->ifa_addr == nullptr || entry->ifa_addr->sa_family != AF_INET) continue;
+        if ((entry->ifa_flags & IFF_UP) == 0 || (entry->ifa_flags & IFF_LOOPBACK) != 0) continue;
+
+        const auto* address = reinterpret_cast<const sockaddr_in*>(entry->ifa_addr);
+        if (address->sin_addr.s_addr == htonl(INADDR_ANY) ||
+            address->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+            continue;
+        }
+
+        char text[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &address->sin_addr, text, sizeof(text)) != nullptr) {
+            addresses.emplace_back(text);
+        }
+    }
+    ::freeifaddrs(list);
+#endif
+
+    std::sort(addresses.begin(), addresses.end());
+    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+    return addresses;
+}
+
+} // namespace vibez::net

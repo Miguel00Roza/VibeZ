@@ -1,5 +1,6 @@
 #pragma once
 
+#include "client/capture/ScreenCapture.hpp"
 #include "client/ui/PresenceDiff.hpp"
 #include "client/ui/ChatHistoryStore.hpp"
 #include "client/ui/ScreenStage.hpp"
@@ -97,6 +98,9 @@ private:
     [[nodiscard]] QString chatServerKey() const;
     void toggleMicrophone(bool active);
     void toggleSharing(bool sharing);
+    // Stops the timer and the capture backend without touching the announced
+    // sharing state; used by the stop path, clearRoom and the close handler.
+    void releaseCapture();
     void requestKeyframeFromSelection();
     void restartAudio();
     void captureScreenFrame();
@@ -232,6 +236,10 @@ private:
     qsizetype shareFrameBytes_{};
     bool shareSystemAudio_{true};
     bool forceKeyframe_{};
+    // WGC backend; `sharedScreen_` stays as the GDI fallback and as the monitor
+    // geometry source when the OS refuses Graphics Capture.
+    vibez::capture::ScreenCapture screenCapture_;
+    vibez::capture::Source shareSource_;
     QScreen* sharedScreen_{};
     QTimer* shareTimer_{};
     // Announced sharing size, republished to the server after a reconnect.

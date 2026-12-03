@@ -1,3 +1,4 @@
+#include "common/net/SocketCompat.hpp"
 #include "common/protocol/Protocol.hpp"
 #include "server/include/vibez/server/Server.hpp"
 #include "server/src/ScreenStream.hpp"
@@ -5,8 +6,6 @@
 #include "server/src/WebServer.hpp"
 #include "tests/TestSupport.hpp"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <opus.h>
 
 #include <algorithm>
@@ -25,6 +24,8 @@
 
 namespace {
 
+namespace net = vibez::net;
+
 using vibez::protocol::ControlType;
 using vibez::protocol::MediaType;
 using vibez::server::ScreenStreamHub;
@@ -33,24 +34,24 @@ using vibez::server::SystemAudioHub;
 using vibez::server::WebServer;
 using vibez::server::WebServerConfig;
 
-std::uint16_t BoundPort(const SOCKET socket) {
+std::uint16_t BoundPort(const net::SocketHandle socket) {
     sockaddr_in address{};
-    int size = sizeof(address);
-    return getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size) == 0 ? ntohs(address.sin_port) : 0;
+    net::SocketLength size = sizeof(address);
+    return ::getsockname(socket, reinterpret_cast<sockaddr*>(&address), &size) == 0 ? ntohs(address.sin_port) : 0;
 }
 
 std::uint16_t FindFreePort() {
-    const SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (socket == INVALID_SOCKET) return 0;
+    const auto socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket == net::kInvalidSocket) return 0;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
-        closesocket(socket);
+    if (::bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError) {
+        net::CloseSocket(socket);
         return 0;
     }
     const auto port = BoundPort(socket);
-    closesocket(socket);
+    net::CloseSocket(socket);
     return port;
 }
 
@@ -149,50 +150,49 @@ void PushFrame(ScreenStreamHub& hub, const std::uint32_t session, const std::uin
     }
 }
 
-SOCKET ConnectTo(const std::uint16_t port) {
-    const SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (socket == INVALID_SOCKET) return INVALID_SOCKET;
+net::SocketHandle ConnectTo(const std::uint16_t port) {
+    const auto socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket == net::kInvalidSocket) return net::kInvalidSocket;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
-        closesocket(socket);
-        return INVALID_SOCKET;
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == net::kSocketError) {
+        net::CloseSocket(socket);
+        return net::kInvalidSocket;
     }
-    const DWORD timeout = 5000;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+    net::SetRecvTimeout(socket, 5000);
     return socket;
 }
 
-bool SendBytes(const SOCKET socket, const void* data, const std::size_t size) {
+bool SendBytes(const net::SocketHandle socket, const void* data, const std::size_t size) {
     const auto* bytes = static_cast<const char*>(data);
     std::size_t sent{};
     while (sent < size) {
-        const int result = send(socket, bytes + sent, static_cast<int>(size - sent), 0);
+        const int result = net::SendBytes(socket, bytes + sent, size - sent, net::SendFlags());
         if (result <= 0) return false;
         sent += static_cast<std::size_t>(result);
     }
     return true;
 }
 
-std::string ReadUntilClosed(const SOCKET socket, const std::size_t limit = 1 << 20) {
+std::string ReadUntilClosed(const net::SocketHandle socket, const std::size_t limit = 1 << 20) {
     std::string data;
     std::array<char, 4096> buffer{};
     while (data.size() < limit) {
-        const int received = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+        const int received = net::RecvBytes(socket, buffer.data(), buffer.size(), 0);
         if (received <= 0) break;
         data.append(buffer.data(), static_cast<std::size_t>(received));
     }
     return data;
 }
 
-std::string ReadUntil(const SOCKET socket, const std::string_view needle, const std::size_t limit = 1 << 20) {
+std::string ReadUntil(const net::SocketHandle socket, const std::string_view needle, const std::size_t limit = 1 << 20) {
     std::string data;
     std::array<char, 4096> buffer{};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     while (data.size() < limit && std::chrono::steady_clock::now() < deadline) {
-        const int received = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+        const int received = net::RecvBytes(socket, buffer.data(), buffer.size(), 0);
         if (received <= 0) break;
         data.append(buffer.data(), static_cast<std::size_t>(received));
         if (data.find(needle) != std::string::npos) break;
@@ -211,21 +211,21 @@ std::string_view BodyOf(const std::string& response) {
 }
 
 std::string HttpGet(const std::uint16_t port, const std::string& target) {
-    const SOCKET socket = ConnectTo(port);
-    if (socket == INVALID_SOCKET) return {};
+    const auto socket = ConnectTo(port);
+    if (socket == net::kInvalidSocket) return {};
     const std::string request = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     std::string response;
     if (SendBytes(socket, request.data(), request.size())) response = ReadUntilClosed(socket);
-    closesocket(socket);
+    net::CloseSocket(socket);
     return response;
 }
 
 std::string RawRequest(const std::uint16_t port, const std::string& request) {
-    const SOCKET socket = ConnectTo(port);
-    if (socket == INVALID_SOCKET) return {};
+    const auto socket = ConnectTo(port);
+    if (socket == net::kInvalidSocket) return {};
     std::string response;
     if (SendBytes(socket, request.data(), request.size())) response = ReadUntilClosed(socket);
-    closesocket(socket);
+    net::CloseSocket(socket);
     return response;
 }
 
@@ -233,20 +233,20 @@ std::string RawRequest(const std::uint16_t port, const std::string& request) {
 // for the server to close the (potentially endless) connection.
 std::string HttpPrefix(const std::uint16_t port, const std::string& target, const std::size_t bytes,
                        const std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
-    const SOCKET socket = ConnectTo(port);
-    if (socket == INVALID_SOCKET) return {};
+    const auto socket = ConnectTo(port);
+    if (socket == net::kInvalidSocket) return {};
     const std::string request = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     std::string response;
     if (SendBytes(socket, request.data(), request.size())) {
         std::array<char, 4096> buffer{};
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (response.size() < bytes && std::chrono::steady_clock::now() < deadline) {
-            const int received = recv(socket, buffer.data(), static_cast<int>(buffer.size()), 0);
+            const int received = net::RecvBytes(socket, buffer.data(), buffer.size(), 0);
             if (received <= 0) break;
             response.append(buffer.data(), static_cast<std::size_t>(received));
         }
     }
-    closesocket(socket);
+    net::CloseSocket(socket);
     return response;
 }
 
@@ -496,9 +496,9 @@ void TestHttpServer() {
     CHECK(StatusCode(RawRequest(port, "garbage\r\n\r\n")) == 400);
 
     // Live stream: headers, first part, then a new frame delivered as a second part.
-    const SOCKET stream = ConnectTo(port);
-    CHECK(stream != INVALID_SOCKET);
-    if (stream != INVALID_SOCKET) {
+    const auto stream = ConnectTo(port);
+    CHECK(stream != net::kInvalidSocket);
+    if (stream != net::kInvalidSocket) {
         const std::string request = "GET /stream.mjpeg?session=1 HTTP/1.1\r\nHost: x\r\n\r\n";
         CHECK(SendBytes(stream, request.data(), request.size()));
         const auto firstPart = ReadUntil(stream, "Content-Length: 3000", 64 * 1024);
@@ -510,7 +510,7 @@ void TestHttpServer() {
         PushFrame(*hub, 1, 2, false, next, 600);
         const auto secondPart = ReadUntil(stream, "Content-Length: 2800", 64 * 1024);
         CHECK(secondPart.find("Content-Length: 2800") != std::string::npos);
-        closesocket(stream);
+        net::CloseSocket(stream);
     }
 
     // Wait for the viewer slot to be released before shutting down.
@@ -536,9 +536,9 @@ void TestViewerLimit() {
     CHECK_MSG(web.Start(config, error), error);
     const auto port = web.Port();
 
-    const SOCKET first = ConnectTo(port);
-    CHECK(first != INVALID_SOCKET);
-    if (first != INVALID_SOCKET) {
+    const auto first = ConnectTo(port);
+    CHECK(first != net::kInvalidSocket);
+    if (first != net::kInvalidSocket) {
         const std::string request = "GET /stream.mjpeg?session=0 HTTP/1.1\r\nHost: x\r\n\r\n";
         CHECK(SendBytes(first, request.data(), request.size()));
         const auto headers = ReadUntil(first, "multipart/x-mixed-replace", 4096);
@@ -548,12 +548,12 @@ void TestViewerLimit() {
         }
         CHECK(web.Viewers() == 1);
         CHECK(StatusCode(HttpGet(port, "/stream.mjpeg")) == 503);
-        closesocket(first);
+        net::CloseSocket(first);
     }
     web.Stop();
 }
 
-bool SendVideoFragments(const SOCKET udp, const std::uint16_t port, const std::uint32_t session,
+bool SendVideoFragments(const net::SocketHandle udp, const std::uint16_t port, const std::uint32_t session,
                         const std::vector<std::uint8_t>& jpeg) {
     constexpr std::size_t kChunk = vibez::protocol::kMaxMediaPayload;
     const auto count = (jpeg.size() + kChunk - 1) / kChunk;
@@ -580,15 +580,16 @@ bool SendVideoFragments(const SOCKET udp, const std::uint16_t port, const std::u
         std::vector<std::uint8_t> packet = headerBytes;
         packet.insert(packet.end(), jpeg.begin() + static_cast<std::ptrdiff_t>(offset),
                       jpeg.begin() + static_cast<std::ptrdiff_t>(offset + bytes));
-        if (sendto(udp, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
-                   reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != static_cast<int>(packet.size())) {
+        if (net::SendToBytes(udp, packet.data(), packet.size(), 0,
+                             reinterpret_cast<const sockaddr*>(&address),
+                             static_cast<net::SocketLength>(sizeof(address))) != static_cast<int>(packet.size())) {
             return false;
         }
     }
     return true;
 }
 
-bool SendAudioFragments(const SOCKET udp, const std::uint16_t port, const std::uint32_t session,
+bool SendAudioFragments(const net::SocketHandle udp, const std::uint16_t port, const std::uint32_t session,
                         const std::vector<std::vector<std::uint8_t>>& frames) {
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -610,21 +611,22 @@ bool SendAudioFragments(const SOCKET udp, const std::uint16_t port, const std::u
         if (headerBytes.empty()) return false;
         std::vector<std::uint8_t> packet = headerBytes;
         packet.insert(packet.end(), frames[index].begin(), frames[index].end());
-        if (sendto(udp, reinterpret_cast<const char*>(packet.data()), static_cast<int>(packet.size()), 0,
-                   reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != static_cast<int>(packet.size())) {
+        if (net::SendToBytes(udp, packet.data(), packet.size(), 0,
+                             reinterpret_cast<const sockaddr*>(&address),
+                             static_cast<net::SocketLength>(sizeof(address))) != static_cast<int>(packet.size())) {
             return false;
         }
     }
     return true;
 }
 
-std::optional<vibez::protocol::ControlMessage> ReadControl(const SOCKET socket, std::vector<std::uint8_t>& inbox,
+std::optional<vibez::protocol::ControlMessage> ReadControl(const net::SocketHandle socket, std::vector<std::uint8_t>& inbox,
                                                           const int timeoutMs) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     std::array<std::uint8_t, 4096> buffer{};
     while (std::chrono::steady_clock::now() < deadline) {
         if (const auto message = vibez::protocol::TryReadControl(inbox)) return message;
-        const int received = recv(socket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+        const int received = net::RecvBytes(socket, buffer.data(), buffer.size(), 0);
         if (received <= 0) break;
         inbox.insert(inbox.end(), buffer.begin(), buffer.begin() + received);
     }
@@ -645,13 +647,13 @@ void TestEndToEnd() {
     server.SetWebConfig(web);
     std::thread serverThread([&] { (void)server.Run(); });
 
-    SOCKET control = INVALID_SOCKET;
-    for (int attempt = 0; attempt < 100 && control == INVALID_SOCKET; ++attempt) {
+    auto control = net::kInvalidSocket;
+    for (int attempt = 0; attempt < 100 && control == net::kInvalidSocket; ++attempt) {
         control = ConnectTo(mediaPort);
-        if (control == INVALID_SOCKET) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (control == net::kInvalidSocket) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    CHECK_MSG(control != INVALID_SOCKET, "Could not connect to the test server");
-    if (control == INVALID_SOCKET) {
+    CHECK_MSG(control != net::kInvalidSocket, "Could not connect to the test server");
+    if (control == net::kInvalidSocket) {
         server.RequestStop();
         serverThread.join();
         return;
@@ -687,8 +689,8 @@ void TestEndToEnd() {
     CHECK(SendBytes(control, sharingPacket.data(), sharingPacket.size()));
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
-    const SOCKET udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    CHECK(udp != INVALID_SOCKET);
+    const auto udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(udp != net::kInvalidSocket);
     const auto jpeg = FakeJpeg(2400, 31);
     CHECK(SendVideoFragments(udp, mediaPort, sessionId, jpeg));
 
@@ -748,8 +750,8 @@ void TestEndToEnd() {
     }
     CHECK(cleared.find("\"streams\":[]") != std::string::npos);
 
-    closesocket(control);
-    closesocket(udp);
+    net::CloseSocket(control);
+    net::CloseSocket(udp);
     server.RequestStop();
     serverThread.join();
     CHECK(server.WebPort() == 0);
@@ -758,8 +760,8 @@ void TestEndToEnd() {
 } // namespace
 
 int main() {
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return 1;
+    net::SocketRuntime runtime;
+    if (!runtime.Ok()) return 1;
 
     TestReassembly();
     TestAudioHub();
@@ -768,6 +770,5 @@ int main() {
     TestViewerLimit();
     TestEndToEnd();
 
-    WSACleanup();
     return vibez::test::Finish("Web tests");
 }

@@ -1,9 +1,7 @@
 #include "server/src/WebServer.hpp"
 
+#include "common/net/SocketCompat.hpp"
 #include "server/src/WebPage.hpp"
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
 
 #include <algorithm>
 #include <array>
@@ -38,26 +36,24 @@ struct Request {
 
 enum class ReadResult { Ok, Malformed, Closed };
 
-void ConfigureSocket(const SOCKET socket) {
-    const DWORD timeout = kIoTimeoutMs;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-    const int nodelay = 1;
-    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+void ConfigureSocket(const net::SocketHandle socket) {
+    net::SetRecvTimeout(socket, kIoTimeoutMs);
+    net::SetSendTimeout(socket, kIoTimeoutMs);
+    net::SetSockOptInt(socket, IPPROTO_TCP, TCP_NODELAY, 1);
 }
 
-bool SendAll(const SOCKET socket, const void* data, const std::size_t size) {
+bool SendAll(const net::SocketHandle socket, const void* data, const std::size_t size) {
     const auto* bytes = static_cast<const char*>(data);
     std::size_t sent{};
     while (sent < size) {
-        const int result = send(socket, bytes + sent, static_cast<int>(size - sent), 0);
+        const int result = net::SendBytes(socket, bytes + sent, size - sent, net::SendFlags());
         if (result <= 0) return false;
         sent += static_cast<std::size_t>(result);
     }
     return true;
 }
 
-bool SendText(const SOCKET socket, const std::string_view text) {
+bool SendText(const net::SocketHandle socket, const std::string_view text) {
     return SendAll(socket, text.data(), text.size());
 }
 
@@ -123,12 +119,12 @@ bool IsMethodToken(const std::string_view method) {
            std::all_of(method.begin(), method.end(), [](const char character) { return character >= 'A' && character <= 'Z'; });
 }
 
-ReadResult ReadRequest(const SOCKET socket, Request& request) {
+ReadResult ReadRequest(const net::SocketHandle socket, Request& request) {
     std::string buffer;
     buffer.reserve(1024);
     std::array<char, 1024> chunk{};
     while (true) {
-        const int received = recv(socket, chunk.data(), static_cast<int>(chunk.size()), 0);
+        const int received = net::RecvBytes(socket, chunk.data(), chunk.size(), 0);
         if (received <= 0) return ReadResult::Closed;
         buffer.append(chunk.data(), static_cast<std::size_t>(received));
         const auto headerEnd = buffer.find("\r\n\r\n");
@@ -218,19 +214,12 @@ std::string StreamsJson(const std::vector<StreamInfo>& streams, const std::size_
     return json;
 }
 
-bool PeerClosed(const SOCKET socket) {
-    fd_set readable;
-    FD_ZERO(&readable);
-    FD_SET(socket, &readable);
-    timeval timeout{0, 0};
-    if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) return false;
+bool PeerClosed(const net::SocketHandle socket) {
+    if (net::SelectReadable(socket, 0) <= 0) return false;
     char byte{};
-    const int received = recv(socket, &byte, 1, MSG_PEEK);
+    const int received = net::RecvBytes(socket, &byte, 1, MSG_PEEK);
     if (received == 0) return true;
-    if (received < 0) {
-        const int error = WSAGetLastError();
-        return error == WSAECONNRESET || error == WSAECONNABORTED || error == WSAENOTCONN;
-    }
+    if (received < 0) return net::IsConnectionReset(net::LastSocketError());
     return false;
 }
 
@@ -239,7 +228,7 @@ bool PeerClosed(const SOCKET socket) {
 struct WebServer::Impl {
     std::shared_ptr<ScreenStreamHub> hub;
     std::shared_ptr<SystemAudioHub> audio;
-    std::atomic<SOCKET> listener{INVALID_SOCKET};
+    std::atomic<net::SocketHandle> listener{net::kInvalidSocket};
     std::atomic<std::uint16_t> port{0};
     std::atomic_bool stopping{false};
     std::atomic<int> viewers{0};
@@ -249,22 +238,18 @@ struct WebServer::Impl {
     std::thread acceptThread;
     std::mutex connectionsMutex;
     std::condition_variable idle;
-    std::unordered_set<SOCKET> connections;
+    std::unordered_set<net::SocketHandle> connections;
 
     void AcceptLoop(const std::shared_ptr<Impl>& self) {
         while (!stopping.load()) {
-            const SOCKET server = listener.load();
-            if (server == INVALID_SOCKET) break;
-            fd_set readable;
-            FD_ZERO(&readable);
-            FD_SET(server, &readable);
-            timeval timeout{0, 200000};
-            if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) continue;
+            const auto server = listener.load();
+            if (server == net::kInvalidSocket) break;
+            if (net::SelectReadable(server, 200) <= 0) continue;
 
             sockaddr_in remote{};
-            int size = sizeof(remote);
-            const SOCKET client = accept(server, reinterpret_cast<sockaddr*>(&remote), &size);
-            if (client == INVALID_SOCKET) continue;
+            net::SocketLength size = sizeof(remote);
+            const auto client = ::accept(server, reinterpret_cast<sockaddr*>(&remote), &size);
+            if (client == net::kInvalidSocket) continue;
             {
                 std::lock_guard lock(connectionsMutex);
                 connections.insert(client);
@@ -274,8 +259,8 @@ struct WebServer::Impl {
         }
     }
 
-    void Finish(const SOCKET socket) {
-        closesocket(socket);
+    void Finish(const net::SocketHandle socket) {
+        net::CloseSocket(socket);
         {
             std::lock_guard lock(connectionsMutex);
             connections.erase(socket);
@@ -284,7 +269,7 @@ struct WebServer::Impl {
         idle.notify_all();
     }
 
-    void HandleConnection(const std::shared_ptr<Impl>& self, const SOCKET socket) {
+    void HandleConnection(const std::shared_ptr<Impl>& self, const net::SocketHandle socket) {
         ConfigureSocket(socket);
         Request request;
         const auto result = ReadRequest(socket, request);
@@ -298,7 +283,7 @@ struct WebServer::Impl {
         self->Finish(socket);
     }
 
-    void Route(const SOCKET socket, const Request& request) {
+    void Route(const net::SocketHandle socket, const Request& request) {
         if (request.method != "GET" && request.method != "HEAD") {
             const std::string body = "Method not allowed.";
             SendText(socket, Response(405, "text/plain; charset=utf-8", body.size(), "Allow: GET, HEAD\r\n"));
@@ -357,7 +342,7 @@ struct WebServer::Impl {
         if (!request.head) SendText(socket, body);
     }
 
-    void SendStream(const SOCKET socket, const std::uint32_t session, const bool head) {
+    void SendStream(const net::SocketHandle socket, const std::uint32_t session, const bool head) {
         int current = viewers.load();
         while (current < static_cast<int>(maxViewers) &&
                !viewers.compare_exchange_weak(current, current + 1)) {
@@ -404,7 +389,7 @@ struct WebServer::Impl {
     // Streams the shared-computer sound as raw PCM16. Audio connections do not
     // touch video frames, so a browser can listen even while the screen is
     // paused.
-    void SendAudio(const SOCKET socket, const std::uint32_t session, const bool head) {
+    void SendAudio(const net::SocketHandle socket, const std::uint32_t session, const bool head) {
         int current = listeners.load();
         while (current < static_cast<int>(maxViewers) &&
                !listeners.compare_exchange_weak(current, current + 1)) {
@@ -467,32 +452,31 @@ bool WebServer::Start(const WebServerConfig& config, std::string& error) {
     impl_->maxViewers = config.maxViewers == 0 ? kDefaultMaxViewers : config.maxViewers;
     impl_->stopping.store(false);
 
-    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener == INVALID_SOCKET) {
-        error = "Cannot create the web socket (error " + std::to_string(WSAGetLastError()) + ")";
+    const auto listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == net::kInvalidSocket) {
+        error = "Cannot create the web socket (error " + std::to_string(net::LastSocketError()) + ")";
         return false;
     }
-    const BOOL reuse = TRUE;
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    net::SetReuseAddress(listener);
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(config.port);
-    if (InetPtonA(AF_INET, config.bindAddress.c_str(), &address.sin_addr) != 1) {
+    if (!net::ParseIPv4(config.bindAddress, address.sin_addr)) {
         address.sin_addr.s_addr = htonl(INADDR_ANY);
     }
-    if (bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
-        listen(listener, SOMAXCONN) == SOCKET_ERROR) {
-        const auto code = WSAGetLastError();
-        closesocket(listener);
+    if (::bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == net::kSocketError ||
+        ::listen(listener, SOMAXCONN) == net::kSocketError) {
+        const auto code = net::LastSocketError();
+        net::CloseSocket(listener);
         error = "Cannot bind the web server to " + config.bindAddress + ":" + std::to_string(config.port) +
                 " (error " + std::to_string(code) + ")";
         return false;
     }
 
     sockaddr_in bound{};
-    int size = sizeof(bound);
-    impl_->port.store(getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &size) == 0
+    net::SocketLength size = sizeof(bound);
+    impl_->port.store(::getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &size) == 0
                           ? ntohs(bound.sin_port)
                           : config.port);
     impl_->listener.store(listener);
@@ -505,15 +489,15 @@ bool WebServer::Start(const WebServerConfig& config, std::string& error) {
 void WebServer::Stop() {
     if (!impl_ || impl_->stopping.exchange(true)) return;
 
-    if (const SOCKET listener = impl_->listener.exchange(INVALID_SOCKET); listener != INVALID_SOCKET) {
-        closesocket(listener);
+    if (const auto listener = impl_->listener.exchange(net::kInvalidSocket); listener != net::kInvalidSocket) {
+        net::CloseSocket(listener);
     }
     {
         // Shutting the connection sockets down (instead of closing them here)
         // makes recv/send fail in the connection threads, which then close the
         // sockets themselves and cannot race with this function.
         std::lock_guard lock(impl_->connectionsMutex);
-        for (const SOCKET socket : impl_->connections) shutdown(socket, SD_BOTH);
+        for (const auto socket : impl_->connections) net::ShutdownBoth(socket);
     }
     if (impl_->acceptThread.joinable()) impl_->acceptThread.join();
 
@@ -523,7 +507,7 @@ void WebServer::Stop() {
 }
 
 std::uint16_t WebServer::Port() const noexcept { return impl_ ? impl_->port.load() : 0; }
-bool WebServer::Running() const noexcept { return impl_ && impl_->listener.load() != INVALID_SOCKET; }
+bool WebServer::Running() const noexcept { return impl_ && impl_->listener.load() != net::kInvalidSocket; }
 std::size_t WebServer::Viewers() const noexcept { return impl_ ? static_cast<std::size_t>(impl_->viewers.load()) : 0; }
 std::size_t WebServer::Listeners() const noexcept { return impl_ ? static_cast<std::size_t>(impl_->listeners.load()) : 0; }
 

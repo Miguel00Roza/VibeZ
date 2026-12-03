@@ -1,6 +1,8 @@
 #include "server/src/ServerConfig.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -57,6 +59,7 @@ void AppendWarning(std::string& warning, const std::string& text) {
 } // namespace
 
 std::filesystem::path DefaultConfigPath() {
+#ifdef _WIN32
     std::vector<wchar_t> buffer(MAX_PATH, L'\0');
     for (;;) {
         const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
@@ -70,6 +73,18 @@ std::filesystem::path DefaultConfigPath() {
     }
     const std::filesystem::path executable(buffer.begin(), buffer.end());
     return executable.parent_path() / L"vibez-server.ini";
+#else
+    // On Linux the executable path is exposed through /proc. In a container the
+    // binary normally lives in /usr/local/bin while --config points at a shared
+    // volume; this fallback keeps native Linux runs working without a flag.
+    std::error_code error;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error && !executable.empty()) {
+        return executable.parent_path() / "vibez-server.ini";
+    }
+    const auto current = std::filesystem::current_path(error);
+    return error ? std::filesystem::path{} : current / "vibez-server.ini";
+#endif
 }
 
 bool LoadServerConfig(const std::filesystem::path& path, ServerConfig& config, std::string& warning) {

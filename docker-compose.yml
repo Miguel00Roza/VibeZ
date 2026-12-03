@@ -1,0 +1,20 @@
+services:
+  vibez-server:
+    build:
+      context: .
+      target: runtime
+    image: vibez-server:latest
+    container_name: vibez-server
+    restart: unless-stopped
+    ports:
+      - "${VOICE_PORT:-28765}:${VOICE_PORT:-28765}/tcp"
+      - "${VOICE_PORT:-28765}:${VOICE_PORT:-28765}/udp"
+      - "${WEB_PORT:-8080}:${WEB_PORT:-8080}/tcp"
+    environment:
+      VOICE_PORT: "${VOICE_PORT:-28765}"
+      WEB_PORT: "${WEB_PORT:-8080}"
+      WEB_BIND: "${WEB_BIND:-0.0.0.0}"
+      NO_WEB: "${NO_WEB:-0}"
+    volumes:
+      - ./docker/vibez-server.ini:/etc/vibez/vibez-server.ini:ro
+    stop_grace_period: 10s

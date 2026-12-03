@@ -2,6 +2,7 @@
 #include "server/src/ServerConfig.hpp"
 
 #include <charconv>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -10,6 +11,14 @@
 #include <string_view>
 
 namespace {
+
+vibez::server::Server* g_server = nullptr;
+
+void HandleStopSignal(int) {
+    // RequestStop only stores an atomic flag, so it is safe enough to call from
+    // the signal handler and lets docker stop / Ctrl+C run the normal cleanup.
+    if (g_server != nullptr) g_server->RequestStop();
+}
 
 void PrintUsage() {
     std::cerr << "Usage: VibeZServer [port] [options]\n"
@@ -134,5 +143,11 @@ int main(int argc, char** argv) {
         web.bindAddress = config.webBindAddress;
         server.SetWebConfig(web);
     }
-    return server.Run() ? 0 : 1;
+
+    std::signal(SIGINT, HandleStopSignal);
+    std::signal(SIGTERM, HandleStopSignal);
+    g_server = &server;
+    const bool ok = server.Run();
+    g_server = nullptr;
+    return ok ? 0 : 1;
 }

@@ -1,12 +1,9 @@
 #include "server/include/vibez/server/Server.hpp"
+#include "common/net/SocketCompat.hpp"
 #include "common/protocol/Protocol.hpp"
 #include "server/src/ScreenStream.hpp"
 #include "server/src/SystemAudio.hpp"
 #include "server/src/WebServer.hpp"
-
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
 
 #include <algorithm>
 #include <array>
@@ -27,7 +24,7 @@ constexpr std::size_t kMaxDatagramsPerDrain = 512;
 
 struct Channel { std::uint32_t id; std::string name; };
 struct Session {
-    SOCKET socket{INVALID_SOCKET};
+    net::SocketHandle socket{net::kInvalidSocket};
     sockaddr_in tcpAddress{};
     sockaddr_in udpAddress{};
     std::uint32_t id{};
@@ -41,10 +38,10 @@ struct Session {
     std::vector<std::uint8_t> received;
 };
 
-bool SendAll(SOCKET socket, const std::vector<std::uint8_t>& bytes) {
+bool SendAll(const net::SocketHandle socket, const std::vector<std::uint8_t>& bytes) {
     std::size_t sent{};
     while (sent < bytes.size()) {
-        const auto result = send(socket, reinterpret_cast<const char*>(bytes.data() + sent), static_cast<int>(bytes.size() - sent), 0);
+        const auto result = net::SendBytes(socket, bytes.data() + sent, bytes.size() - sent, net::SendFlags());
         if (result <= 0) return false;
         sent += static_cast<std::size_t>(result);
     }
@@ -56,41 +53,12 @@ std::vector<std::uint8_t> ErrorPayload(const std::string& text) {
     writer.String(text, 200);
     return writer.Data();
 }
-
-std::vector<std::string> LocalIPv4Addresses() {
-    ULONG bufferSize{};
-    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    if (GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &bufferSize) != ERROR_BUFFER_OVERFLOW) return {};
-
-    std::vector<unsigned char> buffer(bufferSize);
-    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &bufferSize) != NO_ERROR) return {};
-
-    std::vector<std::string> addresses;
-    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
-            const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
-            if (address == nullptr || address->sin_family != AF_INET ||
-                address->sin_addr.s_addr == htonl(INADDR_ANY) ||
-                address->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
-                continue;
-            }
-            char text[INET_ADDRSTRLEN]{};
-            if (InetNtopA(AF_INET, &address->sin_addr, text, static_cast<DWORD>(std::size(text))) != nullptr) {
-                addresses.emplace_back(text);
-            }
-        }
-    }
-    std::sort(addresses.begin(), addresses.end());
-    addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-    return addresses;
-}
 } // namespace
 
 struct Server::Impl {
-    SOCKET tcpListener{INVALID_SOCKET};
-    SOCKET udpSocket{INVALID_SOCKET};
-    std::unordered_map<SOCKET, Session> sessions;
+    net::SocketHandle tcpListener{net::kInvalidSocket};
+    net::SocketHandle udpSocket{net::kInvalidSocket};
+    std::unordered_map<net::SocketHandle, Session> sessions;
     std::vector<Channel> channels{{kLobbyChannel, "Lobby"}};
     std::uint32_t nextSessionId{1};
     std::uint32_t nextChannelId{2};
@@ -98,11 +66,11 @@ struct Server::Impl {
     std::shared_ptr<SystemAudioHub> audioHub{std::make_shared<SystemAudioHub>()};
     std::unique_ptr<WebServer> web;
 
-    void CloseSession(const SOCKET socket) {
+    void CloseSession(const net::SocketHandle socket) {
         const auto it = sessions.find(socket);
         if (it == sessions.end()) return;
         std::cerr << "Client disconnected: " << (it->second.name.empty() ? "pending" : it->second.name) << "\n";
-        closesocket(socket);
+        net::CloseSocket(socket);
         sessions.erase(it);
     }
 
@@ -284,8 +252,9 @@ struct Server::Impl {
                         const std::uint32_t sourceId) {
         for (const auto& [socket, recipient] : sessions) {
             if (!recipient.authenticated || recipient.id == sourceId || recipient.channel != channelId) continue;
-            sendto(udpSocket, reinterpret_cast<const char*>(data), static_cast<int>(size), 0,
-                   reinterpret_cast<const sockaddr*>(&recipient.udpAddress), sizeof(recipient.udpAddress));
+            net::SendToBytes(udpSocket, data, size, 0,
+                             reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
+                             static_cast<net::SocketLength>(sizeof(recipient.udpAddress)));
         }
     }
 
@@ -299,20 +268,16 @@ struct Server::Impl {
         std::vector<PendingVideo> videos;
 
         for (std::size_t processed = 0; processed < kMaxDatagramsPerDrain; ++processed) {
-            fd_set readable;
-            FD_ZERO(&readable);
-            FD_SET(udpSocket, &readable);
-            timeval timeout{0, 0};
-            if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) break;
+            if (net::SelectReadable(udpSocket, 0) <= 0) break;
 
             sockaddr_in sender{};
-            int senderSize = sizeof(sender);
-            const int received = recvfrom(udpSocket, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
-                                          reinterpret_cast<sockaddr*>(&sender), &senderSize);
-            if (received == SOCKET_ERROR) {
+            net::SocketLength senderSize = sizeof(sender);
+            const int received = net::RecvFromBytes(udpSocket, buffer.data(), buffer.size(), 0,
+                                                    reinterpret_cast<sockaddr*>(&sender), &senderSize);
+            if (received == net::kSocketError) {
                 // Winsock discards a datagram that does not fit the buffer.
                 // Keep draining instead of stalling the whole relay loop.
-                if (WSAGetLastError() == WSAEMSGSIZE) continue;
+                if (net::IsMessageTooLarge(net::LastSocketError())) continue;
                 break;
             }
             if (received == 0) break;
@@ -376,30 +341,36 @@ void Server::SetWebConfig(const WebConfig& config) {
 std::uint16_t Server::WebPort() const noexcept { return webPort_.load(); }
 
 bool Server::Run() {
-    WSADATA data{};
-    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) { std::cerr << "WSAStartup failed\n"; return false; }
+    net::SocketRuntime socketRuntime;
+    if (!socketRuntime.Ok()) { std::cerr << "Network initialization failed\n"; return false; }
     const auto cleanup = [this] {
         // The viewer threads read frames from the hub, so stop them before the
-        // sockets (and then WSA) are torn down.
+        // sockets (and then the socket runtime) are torn down.
         if (impl_->web) { impl_->web->Stop(); impl_->web.reset(); }
         impl_->hub->Clear();
         impl_->audioHub->Clear();
         webPort_.store(0);
-        for (const auto& [socket, session] : impl_->sessions) closesocket(socket);
+        for (const auto& [socket, session] : impl_->sessions) net::CloseSocket(socket);
         impl_->sessions.clear();
-        if (impl_->tcpListener != INVALID_SOCKET) closesocket(impl_->tcpListener);
-        if (impl_->udpSocket != INVALID_SOCKET) closesocket(impl_->udpSocket);
-        WSACleanup();
+        if (impl_->tcpListener != net::kInvalidSocket) net::CloseSocket(impl_->tcpListener);
+        if (impl_->udpSocket != net::kInvalidSocket) net::CloseSocket(impl_->udpSocket);
     };
-    impl_->tcpListener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); impl_->udpSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (impl_->tcpListener == INVALID_SOCKET || impl_->udpSocket == INVALID_SOCKET) { std::cerr << "Socket creation failed\n"; cleanup(); return false; }
-    int udpBuffer = kUdpSocketBufferBytes;
-    setsockopt(impl_->udpSocket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&udpBuffer), sizeof(udpBuffer));
-    setsockopt(impl_->udpSocket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&udpBuffer), sizeof(udpBuffer));
+    impl_->tcpListener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    impl_->udpSocket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (impl_->tcpListener == net::kInvalidSocket || impl_->udpSocket == net::kInvalidSocket) { std::cerr << "Socket creation failed\n"; cleanup(); return false; }
+    net::SetSockOptInt(impl_->udpSocket, SOL_SOCKET, SO_RCVBUF, kUdpSocketBufferBytes);
+    net::SetSockOptInt(impl_->udpSocket, SOL_SOCKET, SO_SNDBUF, kUdpSocketBufferBytes);
+    net::SetReuseAddress(impl_->tcpListener);
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_ANY); address.sin_port = htons(port_);
-    if (bind(impl_->tcpListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR || listen(impl_->tcpListener, SOMAXCONN) == SOCKET_ERROR || bind(impl_->udpSocket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) { std::cerr << "Cannot bind TCP/UDP port " << port_ << " (error " << WSAGetLastError() << ")\n"; cleanup(); return false; }
+    if (::bind(impl_->tcpListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError ||
+        ::listen(impl_->tcpListener, SOMAXCONN) == net::kSocketError ||
+        ::bind(impl_->udpSocket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError) {
+        std::cerr << "Cannot bind TCP/UDP port " << port_ << " (error " << net::LastSocketError() << ")\n";
+        cleanup();
+        return false;
+    }
     std::cout << "VibeZ server listening on TCP/UDP " << port_ << "\n";
-    const auto addresses = LocalIPv4Addresses();
+    const auto addresses = net::LocalIpv4Addresses();
     if (addresses.empty()) {
         std::cout << "No LAN IPv4 address found. Local-only address: 127.0.0.1:" << port_ << "\n";
     } else {
@@ -432,19 +403,28 @@ bool Server::Run() {
         std::cout << std::flush;
     }
     while (!stop_.load()) {
-        fd_set readable; FD_ZERO(&readable); FD_SET(impl_->tcpListener, &readable); FD_SET(impl_->udpSocket, &readable);
-        for (const auto& [socket, session] : impl_->sessions) FD_SET(socket, &readable);
-        timeval timeout{0, 200000};
-        if (select(0, &readable, nullptr, nullptr, &timeout) == SOCKET_ERROR) break;
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(impl_->tcpListener, &readable);
+        FD_SET(impl_->udpSocket, &readable);
+        net::SocketHandle highest = (std::max)(impl_->tcpListener, impl_->udpSocket);
+        for (const auto& [socket, session] : impl_->sessions) {
+            FD_SET(socket, &readable);
+            highest = (std::max)(highest, socket);
+        }
+        if (net::SelectReadableSet(&readable, highest, 200) == net::kSocketError) break;
         if (FD_ISSET(impl_->tcpListener, &readable)) {
-            sockaddr_in remote{}; int size = sizeof(remote); const SOCKET socket = accept(impl_->tcpListener, reinterpret_cast<sockaddr*>(&remote), &size);
-            if (socket != INVALID_SOCKET) impl_->sessions.emplace(socket, Session{socket, remote});
+            sockaddr_in remote{};
+            net::SocketLength size = sizeof(remote);
+            const auto socket = ::accept(impl_->tcpListener, reinterpret_cast<sockaddr*>(&remote), &size);
+            if (socket != net::kInvalidSocket) impl_->sessions.emplace(socket, Session{socket, remote});
         }
         if (FD_ISSET(impl_->udpSocket, &readable)) impl_->RelayMedia();
-        std::vector<SOCKET> disconnect;
+        std::vector<net::SocketHandle> disconnect;
         for (auto& [socket, session] : impl_->sessions) {
             if (!FD_ISSET(socket, &readable)) continue;
-            std::array<std::uint8_t, 4096> input{}; const int received = recv(socket, reinterpret_cast<char*>(input.data()), static_cast<int>(input.size()), 0);
+            std::array<std::uint8_t, 4096> input{};
+            const int received = net::RecvBytes(socket, input.data(), input.size(), 0);
             if (received <= 0) { disconnect.push_back(socket); continue; }
             session.received.insert(session.received.end(), input.begin(), input.begin() + received);
             while (true) { const auto message = protocol::TryReadControl(session.received); if (!message) break; impl_->HandleMessage(session, *message); }

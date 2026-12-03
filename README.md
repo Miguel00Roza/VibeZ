@@ -21,6 +21,7 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 ## Estado atual
 
 - `VibeZServer.exe`: servidor TCP/UDP, com canal `Lobby`, criação/remoção de canais, entrada/saída, mute e estado de compartilhamento.
+- Servidor headless também compila e roda em Linux/Alpine e em Docker, com os mesmos canais, relay UDP e visualizador web. O cliente gráfico e o áudio WASAPI continuam exclusivos do Windows.
 - `VibeZ.exe`: cliente com interface gráfica Qt 6 (Widgets). Permite conectar, criar/entrar em canais, ver participantes e níveis de voz, mutar o microfone, ajustar o volume de voz e o volume do som da tela de cada participante, compartilhar a tela com o som do computador, pedir keyframe e reiniciar o áudio sem desconectar.
 - **Configurações** (`Ctrl+,`): diálogo com seções Áudio, Identidade e Vídeo — escolha de microfone e alto-falante, teste de microfone com medidor de nível, teste de tom na saída, ganho do microfone (0–200%), volume de quem fala, apelido/servidor/porta padrão, qualidade do vídeo e push-to-talk. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini` e vale na próxima abertura.
 - **Bandeja do Windows**: fechar a janela durante uma chamada só a esconde — a sessão, o áudio e o push-to-talk continuam ativos. O ícone da bandeja fica cinza e cortado quando o microfone está mudo, abre a janela com um clique e oferece **Abrir**, **Microfone**, **Ensurdecer**, **Fechar para a bandeja** (ligado por padrão) e **Sair** (a saída de verdade). Notificações nativas avisam quando alguém entra, sai ou começa a compartilhar, e quando a conexão cai, desde que a janela não esteja em foco.
@@ -58,6 +59,68 @@ ctest --test-dir out/build/vibez-windows-debug -C Debug --output-on-failure
 ```
 
 Os executáveis serão criados em `out/build/vibez-windows-debug/Debug/`. O `opus.dll` e as DLLs/plugins do Qt são copiados automaticamente para o lado de `VibeZ.exe`. Se o Qt estiver em outro prefixo, ajuste `CMAKE_PREFIX_PATH` ou a variável de ambiente `PATH`.
+
+## Servidor no Linux
+
+O cliente gráfico e o áudio WASAPI continuam exclusivos do Windows, mas o servidor headless roda em Linux/musl sem mudanças de protocolo. O CMake separa os dois produtos:
+
+- `VIBEZ_BUILD_SERVER` (padrão `ON`): compila `VibeZServer` em Windows e Linux.
+- `VIBEZ_BUILD_CLIENT` (padrão `ON` apenas no Windows): compila a GUI Qt, o cliente de console e o áudio WASAPI.
+
+Em Debian/Ubuntu, as dependências do servidor são `build-essential`, `cmake`, `ninja-build`, `pkg-config` e `libopus-dev`. No Alpine, `build-base`, `cmake`, `ninja`, `pkgconf` e `opus-dev`. O Opus é encontrado via `pkg-config`; não é necessário vcpkg no Linux.
+
+```bash
+cmake --preset linux-release
+cmake --build out/build/vibez-linux-release
+ctest --test-dir out/build/vibez-linux-release --output-on-failure
+./out/build/vibez-linux-release/VibeZServer --print-config
+```
+
+Os presets `linux-debug` e `linux-release` já passam `VIBEZ_BUILD_CLIENT=OFF`. Sem preset:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DVIBEZ_BUILD_CLIENT=OFF -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+No Linux, `vibez_server_integration_tests` e `vibez_web_tests` também rodam e cobrem `select`, relay UDP, rotas HTTP e o caminho completo cliente → servidor → página. Os testes de Qt, WASAPI e rede do cliente continuam restritos ao Windows.
+
+O `vibez-server.ini` é procurado ao lado do executável (`/proc/self/exe`); em containers o caminho é fixado com `--config /etc/vibez/vibez-server.ini`. O `SIGINT`/`SIGTERM` encerra o servidor de forma graciosa, então `docker stop` e `Ctrl+C` fecham as conexões sem matar o processo abruptamente.
+
+## Docker
+
+O `Dockerfile` usa Alpine e monta a imagem em dois estágios: build/teste com `opus-dev`, runtime com apenas `opus` e `libstdc++`. O cliente não entra na imagem.
+
+```bash
+# Sobe o servidor em segundo plano (TCP/UDP 28765 e HTTP 8080)
+docker compose up -d --build
+
+# Acompanha o log e derruba de forma graciosa
+docker logs -f vibez-server
+docker compose down
+```
+
+O `docker-compose.yml` publica `28765/tcp` (controle, voz e vídeo), `28765/udp` (relay de mídia) e `8080/tcp` (visualizador no navegador), monta `docker/vibez-server.ini` como somente leitura e usa `restart: unless-stopped`. Para trocar as portas sem editar o arquivo:
+
+```bash
+VOICE_PORT=29000 WEB_PORT=29001 docker compose up -d --build
+```
+
+Variáveis aceitas pelo entrypoint: `VOICE_PORT`, `WEB_PORT`, `WEB_BIND`, `NO_WEB=1` e `VIBEZ_CONFIG` (caminho alternativo do `.ini`). Sem variáveis, usa o arquivo montado. Para passar argumentos próprios ao servidor:
+
+```bash
+docker run --rm vibez-server:latest /usr/local/bin/VibeZServer --help
+```
+
+Para rodar a suíte de testes dentro da imagem de build:
+
+```bash
+docker build --target test -t vibez-server:test .
+```
+
+Em servidor Linux, libere **a mesma porta TCP e UDP** da voz e a porta TCP do site no firewall (por exemplo, `ufw allow 28765/tcp`, `ufw allow 28765/udp` e `ufw allow 8080/tcp`). A página não tem autenticação; para expor só a voz, suba com `NO_WEB=1` ou restrinja o `8080` a uma rede confiável.
 
 ## Instaladores (Windows)
 
@@ -279,6 +342,8 @@ Comandos do cliente de console:
 - `vibez_network_tests`: reconexão, presença, erros, keyframe, relay de voz, som de tela, fragmentos de vídeo, chat e indicador de digitando.
 - `vibez_voice_network_tests`: encode Opus → UDP → decode → mixagem, fluxos de voz/tela e isolamento por canal.
 - `vibez_web_tests`: remontagem de frames no servidor, seleção/auto-follow de quem compartilha, rotas HTTP, streaming MJPEG ao vivo, limite de espectadores, hub de som (decode Opus, PLC em perdas, filtro de voz, início/fim de compartilhamento), rota `/audio.pcm` e caminho completo cliente → servidor → página para vídeo e som.
+
+No Linux/Alpine, `ctest` roda `vibez_protocol_tests`, `vibez_server_config_tests`, `vibez_server_integration_tests` e `vibez_web_tests`; os demais alvos são exclusivos do Windows.
 
 O teste manual com dois clientes na mesma máquina confirmou conexão, presença, entrada no mesmo canal e tráfego de voz bidirecional (contador de pacotes recebidos e níveis por usuário não nulos). Um teste de fumaça com duas instâncias da GUI Qt (`QT_QPA_PLATFORM=offscreen --auto-connect --quit-after`) confirma conexão e presença dos dois participantes. Os fluxos da 0.3 também foram exercitados na GUI real por UI Automation: o indicador “Beta está digitando…” aparece e expira sozinho, a mensagem enviada por outro cliente chega com a menção destacada, a aba Chat mostra o contador de não lidas e o histórico completo volta depois de fechar e reabrir o cliente. A reconexão foi simulada derrubando o TCP no meio da chamada: a faixa de tentativa aparece, o cliente volta sozinho e reentra no canal. O mesmo teste foi repetido com a tela sendo compartilhada: depois da queda, o próprio cliente republica o compartilhamento (\"Compartilhamento retomado após reconectar\"), o servidor volta a receber quadros a ~10 fps e o outro participante continua assistindo ao vivo, sem precisar clicar em nada. O caminho degradado também foi verificado na GUI real: com um `captureDeviceId` inexistente no `VibeZ.ini`, o cliente conecta, mostra “Ouvindo, mas o microfone falhou: Open capture device failed (HRESULT 0x80070490)”, continua recebendo áudio e exibe `Mic: … • Saída: …` no tooltip da pílula de estado; o diálogo de configurações abre com o dispositivo ausente marcado como indisponível. O teste auditivo (falar e ouvir de verdade) ainda depende de execução interativa em duas máquinas.
 
