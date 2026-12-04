@@ -26,8 +26,8 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 
 - `VibeZServer.exe`: servidor TCP/UDP, com canal `Lobby`, criação/remoção de canais, entrada/saída, mute e estado de compartilhamento.
 - Servidor headless também compila e roda em Linux/Alpine e em Docker, com os mesmos canais, relay UDP e visualizador web. O cliente gráfico e o áudio WASAPI continuam exclusivos do Windows.
-- `VibeZ.exe`: cliente com interface gráfica Qt 6 (Widgets). Permite conectar, criar/entrar em canais, ver participantes e níveis de voz, mutar o microfone, ajustar o volume de voz e o volume do som da tela de cada participante, compartilhar a tela com o som do computador, pedir keyframe e reiniciar o áudio sem desconectar.
-- **Configurações** (`Ctrl+,`): diálogo com seções Áudio, Identidade, Vídeo e Atualizações — escolha de microfone e alto-falante, teste de microfone com medidor de nível, teste de tom na saída, ganho do microfone (0–200%), volume de quem fala, apelido/servidor/porta padrão, qualidade do vídeo, push-to-talk e verificação de atualizações. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini` e vale na próxima abertura.
+- `VibeZ.exe`: cliente com interface gráfica Qt 6 (Widgets). Permite conectar, criar/entrar em canais, ver participantes e níveis de voz, mutar o microfone, tratar a voz com cancelamento de eco, supressão de ruído, ganho automático e portão por detecção de voz, ajustar o volume de voz e o volume do som da tela de cada participante, compartilhar a tela com o som do computador, assistir à transmissão de um participante em uma janela própria, pedir keyframe e reiniciar o áudio sem desconectar.
+- **Configurações** (`Ctrl+,`): diálogo com seções Áudio, Identidade, Vídeo e Atualizações — escolha de microfone e alto-falante, teste de microfone com medidor de nível, teste de tom na saída, ganho do microfone (0–200%), tratamento de voz (eco, ruído, ganho automático e detecção de voz), volume de quem fala, apelido/servidor/porta padrão, qualidade do vídeo, aceleração de hardware na captura, push-to-talk e verificação de atualizações. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini` e vale na próxima abertura.
 - **Bandeja do Windows**: fechar a janela durante uma chamada só a esconde — a sessão, o áudio e o push-to-talk continuam ativos. O ícone da bandeja fica cinza e cortado quando o microfone está mudo, abre a janela com um clique e oferece **Abrir**, **Microfone**, **Ensurdecer**, **Fechar para a bandeja** (ligado por padrão) e **Sair** (a saída de verdade). Notificações nativas avisam quando alguém entra, sai ou começa a compartilhar, e quando a conexão cai, desde que a janela não esteja em foco.
 - **Atalhos globais**: `Ctrl+Shift+M` alterna o microfone e `Ctrl+Shift+D` alterna o ensurdecer, mesmo com a janela escondida na bandeja. Ensurdecer silencia todo o áudio recebido no próprio cliente (sem avisar o servidor) e muta o microfone junto, como no Discord; ao desensurdecer, o microfone volta apenas se ele estava ativo antes. Se outro programa já usa a combinação, o cliente avisa no registro e segue sem aquele atalho.
 - **Atualizações automáticas**: a versão instalada consulta as releases oficiais no GitHub (no máximo uma vez por dia, se a opção estiver ligada), avisa na bandeja e oferece **Baixar atualização** na tela inicial. O download é conferido com SHA-256 e uma assinatura ECDSA P-256 antes de qualquer execução; o cliente fecha, o instalador roda em silêncio com `/VERYSILENT` e o `VibeZUpdater.exe` reabre o VibeZ já atualizado. A versão atual também aparece no rodapé da tela de conexão, que traz o botão **Verificar atualizações**.
@@ -39,7 +39,7 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 - `VibeZConsole.exe`: cliente de linha de comando mantido para diagnóstico e automação.
 - Protocolo binário **versão 4**: TCP para controle e UDP para mídia. O áudio da voz e o som do computador viajam como fluxos Opus independentes, identificados por flag. O servidor só encaminha UDP de usuários autenticados no mesmo canal, descarta áudio de usuários mutados e vídeo/som de tela de quem não está compartilhando. Keepalives UDP mantêm o mapeamento NAT e ensinam o endpoint real de cada cliente. A versão 4 não é compatível com clientes/servidores anteriores.
 - Áudio ponta a ponta: captura WASAPI em modo compartilhado (48 kHz mono PCM16), quadros Opus de 20 ms (24 kbps para voz e 64 kbps para som da tela), jitter buffer independente por fluxo e usuário, decode, mixagem por usuário e reprodução WASAPI. As threads de áudio usam MMCSS e opt-out de throttling para continuar estáveis com a janela minimizada, e as streams WASAPI se recriam automaticamente após erros de dispositivo.
-- Compartilhamento de tela: captura do monitor principal em JPEG, fragmentação em datagramas UDP, remontagem por `(sessão, frame)` com múltiplos frames em voo, envio ritmado com bitrate escolhido (4, 8, 12 ou 20 Mbps; padrão 8 Mbps) e orçamento de bytes por frame derivado de bitrate ÷ FPS para evitar filas e travamentos. O visualizador remoto é atualizado na GUI.
+- Compartilhamento de tela: captura do monitor ou de uma janela em JPEG, fragmentação em datagramas UDP, remontagem por `(sessão, frame)` com múltiplos frames em voo, envio ritmado com bitrate escolhido (4, 8, 12 ou 20 Mbps; padrão 8 Mbps) e orçamento de bytes por frame derivado de bitrate ÷ FPS para evitar filas e travamentos. A captura usa Windows Graphics Capture por padrão, lendo o quadro direto da GPU; a opção de aceleração de hardware pode ser desligada para usar GDI (monitor), útil em máquinas com driver problemático. O visualizador remoto abre em uma janela própria por participante.
 - Visualizador no navegador: o próprio servidor reutiliza os fragmentos de vídeo já retransmitidos e publica a tela compartilhada em uma página web, sem instalar nada no PC ou no celular. A página tem seletor de quem está compartilhando, acompanhamento automático do compartilhamento mais recente, status ao vivo, resolução, tela cheia, picture-in-picture (com alternativa para navegadores sem a API de janela flutuante), download do quadro atual, reconexão automática e **som do computador** com botão de ativar/desativar e volume próprio.
 - Cliente sem bloqueio: `ClientSession` compartilha rede, áudio e vídeo entre a GUI e o console; a interface apenas consulta eventos e níveis por um timer de 20 ms.
 - Reconexão automática com backoff exponencial e jitter, contador de tentativas exposto à interface e reentrada automática no canal.
@@ -49,7 +49,7 @@ Ainda não há autenticação por senha, TLS/DTLS nem criptografia. A ausência 
 
 ## Compilação (Windows 10/11 x64)
 
-Requer Visual Studio 2026 com ferramentas C++ e CMake 3.25 ou superior. As dependências são declaradas em `vcpkg.json` (Opus, spdlog, stb e Qt 6 `qtbase` com Widgets e `windeployqt`). Abra um *Developer Command Prompt for VS x64* e instale-as uma vez:
+Requer Visual Studio 2026 com ferramentas C++ e CMake 3.25 ou superior. As dependências são declaradas em `vcpkg.json` (Opus, spdlog, stb e Qt 6 `qtbase` com Widgets e `windeployqt`). O tratamento de voz usa o SpeexDSP, que fica embutido em `third_party/speexdsp` (BSD-3-Clause) e não precisa de vcpkg. Abra um *Developer Command Prompt for VS x64* e instale as dependências uma vez:
 
 ```powershell
 vcpkg install --triplet x64-windows
@@ -177,17 +177,18 @@ A chave privada fica **fora do repositório**, em `%USERPROFILE%\.vibez\update-s
 
 ## Interface do cliente
 
-A janela principal segue o layout do Discord no tema escuro, com cinco áreas fixas:
+A janela principal segue o layout do Discord no tema escuro, com quatro áreas fixas:
 
 | Área | Conteúdo |
 |---|---|
 | **Trilho do servidor** (72 px) | botão do servidor, contador de participantes e botão **+** para criar canais |
 | **Barra lateral** (248 px) | nome do servidor, lista de canais de voz (clique para entrar), painel de voz com nível do microfone e botão de compartilhar, e painel do usuário com microfone, configurações e desconectar |
-| **Palco** | tela compartilhada recebida, com barra de informações e volume da transmissão |
 | **Chat / Registro** | abas segmentadas; o chat tem histórico local, menções e indicador de digitando, e o registro guarda eventos técnicos |
 | **Participantes** (240 px) | avatar com iniciais, anel verde enquanto a pessoa fala, ícones de mudo/compartilhando e contagem |
 
-Os controles por participante ficam no **menu de contexto** (clique com o botão direito em um nome): volume de voz (0–100%), volume do som da tela (0–150%, habilitado quando a pessoa compartilha), **Silenciar para mim** e **Pedir keyframe**. O estado da conexão aparece como uma pílula colorida no cabeçalho ("Conectado", "Reconectando"…), e os detalhes (ID da sessão, dispositivos, pacotes recebidos) ficam no tooltip dela. Todos os ícones e avatares são desenhados com `QPainter` em `client/ui/Icons.cpp`: nenhum arquivo de imagem é instalado.
+Não existe um painel fixo de tela: quem está transmitindo ganha um selo **AO VIVO** na lista de participantes e uma faixa **Assistir** acima do chat. Um clique no participante que compartilha (ou na faixa) abre o visualizador em uma janela separada, com ajuste **Ajustar/Preencher/1:1**, tela cheia, picture-in-picture, volume do som da tela e atalhos `F`, `M`, `P`, `R` e `Esc`. A janela pede um keyframe ao abrir e fecha sozinha quando a transmissão termina.
+
+Os controles por participante ficam no **menu de contexto** (clique com o botão direito em um nome): assistir à transmissão, volume de voz (0–100%), volume do som da tela (0–150%, habilitado quando a pessoa compartilha), **Silenciar para mim** e **Pedir keyframe**. O estado da conexão aparece como uma pílula colorida no cabeçalho ("Conectado", "Reconectando"…), e os detalhes (ID da sessão, dispositivos, pacotes recebidos) ficam no tooltip dela. Todos os ícones e avatares são desenhados com `QPainter` em `client/ui/Icons.cpp`: nenhum arquivo de imagem é instalado.
 
 O chat guarda o que foi dito em cada canal. As mensagens são gravadas em `%APPDATA%\VibeZ\history\` (um arquivo JSON Lines por servidor + canal), o que permite fechar e reabrir o VibeZ sem perder a conversa; ao entrar em um canal, as últimas 200 mensagens aparecem na hora. Cada arquivo tem teto de 1 MiB e 400 linhas — ao passar disso, as mais antigas são descartadas. Mensagens consecutivas da mesma pessoa em até 5 minutos ficam agrupadas, `@apelido` pinta a mensagem com o azul de menção e, com a janela fora de foco, a aba **Chat** ganha um contador de não lidas (ele zera ao voltar para a aba). **Enter** envia, **Shift+Enter** quebra a linha e o botão direito no histórico oferece **Limpar conversa deste canal**.
 
@@ -201,14 +202,16 @@ Abra pelo ícone de engrenagem no painel do usuário (na sala), pelo botão **Co
 
 | Aba | O que ajusta |
 |---|---|
-| **Áudio** | microfone e alto-falante (com “padrão do Windows” automático), teste de microfone com medidor de nível, tom de teste na saída, ganho do microfone (0–200%), volume de quem fala (0–100%) e “compartilhar o som do computador” |
+| **Áudio** | microfone e alto-falante (com “padrão do Windows” automático), teste de microfone com medidor de nível, tom de teste na saída, ganho do microfone (0–200%), volume de quem fala (0–100%), “compartilhar o som do computador” e o tratamento de voz: cancelamento de eco, supressão de ruído (com intensidade), ganho automático e portão por detecção de voz |
 | **Identidade** | apelido (1–32 bytes), servidor e porta padrão usados na tela de conexão |
-| **Vídeo** | FPS (1–30), qualidade do JPEG (10–95%), largura máxima e bitrate do compartilhamento, além do push-to-talk |
+| **Vídeo** | FPS (1–30), qualidade do JPEG (10–95%), largura máxima e bitrate do compartilhamento, aceleração de hardware na captura (Windows Graphics Capture × GDI) e push-to-talk |
 | **Atualizações** | versão instalada, “verificar ao iniciar” e **Verificar agora**; quando há uma versão nova, oferece **Baixar e instalar** |
 
 - **Teste de microfone**: abre o dispositivo escolhido por até 12 segundos e mostra o nível no medidor. Se o dispositivo não abrir, o diálogo explica o erro em vez de falhar em silêncio.
 - **Teste de alto-falante**: toca um tom curto de 440 Hz na saída escolhida.
 - **Push-to-talk**: com a opção ligada, o microfone só transmite enquanto a tecla é mantida (padrão `Ctrl+Space`). O botão do microfone continua sendo um mudo definitivo: com ele desligado, o atalho não transmite. O atalho é global (`RegisterHotKey`); se outro programa já o usa, o VibeZ avisa no registro e desliga a opção.
+- **Tratamento de voz**: a cadeia roda antes do Opus e pode ser ligada ou desligada em tempo real — filtro passa-alta, cancelamento de eco (usa o áudio que está saindo dos alto-falantes como referência), supressão de ruído, ganho automático e portão por detecção de voz. A intensidade da supressão de ruído vai de −6 dB (suave) a −60 dB (agressiva); o padrão é −25 dB.
+- **Aceleração de hardware na captura**: ligada por padrão, lê os quadros pelo Windows Graphics Capture direto da GPU. Desligue para forçar GDI ao compartilhar um monitor; como o GDI não captura uma janela isolada, compartilhar uma janela específica sempre usa Windows Graphics Capture.
 - Aplicar um novo dispositivo em uma chamada em andamento recria só as streams WASAPI, sem derrubar a sessão. O painel de voz mostra sempre `Mic: … • Saída: …` e o tooltip da pílula de estado repete o resumo.
 - Alterar o **apelido** exige reconectar: use **Salvar e reconectar** na aba Identidade.
 
@@ -221,6 +224,11 @@ playbackDeviceId=
 microphoneGain=1.0    ; 0.0 a 2.0
 masterVolume=100      ; 0 a 100
 shareSystemAudio=true
+echoCancellation=true  ; remove o eco dos alto-falantes
+noiseSuppression=true  ; reduz ruído de fundo
+noiseSuppressionLevel=-25 ; -60 (forte) a -6 (suave)
+automaticGain=true     ; mantém o volume da voz constante
+voiceActivity=true     ; portão que silencia os intervalos
 [identity]
 nickname=Convidado
 host=127.0.0.1
@@ -230,6 +238,7 @@ fps=10
 jpegQuality=55
 maxWidth=960
 bitrateMbps=8
+captureGpu=true        ; false força a captura GDI (monitor)
 [pushToTalk]
 enabled=false
 shortcut=Ctrl+Space
@@ -359,7 +368,7 @@ Comandos do cliente de console:
 `ctest` cobre:
 
 - `vibez_protocol_tests`: framing, validação, limites, keepalive e flags de áudio/vídeo do protocolo v4.
-- `vibez_audio_tests`: Opus, resampler, framer, jitter buffer, filas e mixer (canais de voz e tela independentes).
+- `vibez_audio_tests`: Opus, resampler, framer, jitter buffer, filas, mixer (canais de voz e tela independentes) e o tratamento de voz (cadeia completa sem falhas e portão de ruído silenciando o intervalo).
 - `vibez_audio_device_tests`: captura e reprodução WASAPI reais (requer dispositivos ativos).
 - `vibez_server_integration_tests`: canais, presença e relay UDP.
 - `vibez_server_config_tests`: leitura do `vibez-server.ini`, chaves globais/desconhecidas, portas inválidas (0, 70000, texto), `web_port=0`, valores parciais e round-trip de gravação.
@@ -383,7 +392,7 @@ O teste manual com dois clientes na mesma máquina confirmou conexão, presença
 - O vídeo é enviado como frames JPEG independentes; não há codec diferencial, então o consumo de banda é maior que o de codecs como H.264/AV1. No navegador, cada espectador consome o bitrate de vídeo escolhido no cliente (8 Mbps por padrão) mais cerca de 0,77 Mbps de som quando o áudio está ligado, sem autenticação e sem criptografia.
 - O push-to-talk depende de um atalho global do Windows; softwares que já usam a mesma combinação impedem o registro (o cliente avisa e desliga a opção).
 - O fallback de formato do WASAPI (resampler manual) existe, mas a negociação de formato alternativa ainda não está implementada.
-- O renderizador D3D11 existente em `client/render` não está integrado; quem recebe a tela usa o palco em Qt (`ScreenStage`), que guarda o quadro original e escala na pintura.
+- O renderizador D3D11 existente em `client/render` não está integrado; quem recebe a tela usa o visualizador em Qt (`ScreenViewer`/`ScreenStage`), que guarda o quadro original e escala na pintura.
 - O histórico de chat é local e não é criptografado: fica em texto JSONL dentro do perfil do Windows, como o `VibeZ.ini`. Não há histórico no servidor nem sincronização entre máquinas.
-- A captura de tela ainda usa GDI/DXGI do monitor principal; a captura por janela/região com Windows Graphics Capture e o vídeo H.264 estão nas próximas fases.
+- A captura de tela usa Windows Graphics Capture (monitor, janela ou região) ou GDI (somente monitor, quando a aceleração de hardware é desligada); o vídeo H.264 ainda está nas próximas fases.
 - Autenticação não existe por decisão de projeto (acesso por apelido, sem conta); TLS/DTLS e endurecimento completo do servidor (limites, filas e rate limiting) ainda não estão implementados.

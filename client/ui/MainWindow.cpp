@@ -6,6 +6,7 @@
 #include "client/ui/MemberList.hpp"
 #include "client/ui/PresenceDiff.hpp"
 #include "client/ui/ScreenStage.hpp"
+#include "client/ui/ScreenViewer.hpp"
 #include "client/ui/SessionController.hpp"
 #include "client/ui/SettingsDialog.hpp"
 #include "client/ui/Theme.hpp"
@@ -145,6 +146,37 @@ QString StageModeName(const vibez::ui::ScreenStage::Mode mode) {
     return QStringLiteral("fit");
 }
 
+// Everyone sharing in the channel the local user is in. VibeZ relays video per
+// channel, so a sharer somewhere else must not appear in the watch affordances.
+QVector<vibez::ui::ScreenViewer::Sharer> SharingParticipants(
+    const std::vector<vibez::client::UserInfo>& users, const quint32 selfId) {
+    quint32 selfChannel = 0;
+    for (const auto& user : users) {
+        if (user.id == selfId) {
+            selfChannel = user.channel;
+            break;
+        }
+    }
+
+    QVector<vibez::ui::ScreenViewer::Sharer> sharers;
+    if (selfChannel == 0) return sharers;
+    for (const auto& user : users) {
+        if (user.id == selfId || !user.sharing || user.channel != selfChannel) continue;
+        sharers.push_back({user.id, QString::fromStdString(user.name)});
+    }
+    return sharers;
+}
+
+vibez::audio::AudioProcessingSettings ToAudioProcessing(const vibez::ui::AudioSettings& audio) {
+    vibez::audio::AudioProcessingSettings processing;
+    processing.echoCancellation = audio.echoCancellation;
+    processing.noiseSuppression = audio.noiseSuppression;
+    processing.automaticGain = audio.automaticGain;
+    processing.voiceActivityDetection = audio.voiceActivity;
+    processing.noiseSuppressionLevel = audio.noiseSuppressionLevel;
+    return processing;
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new SessionController(this)) {
@@ -157,6 +189,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     controller_->setAudioDevices(settings_.audio.captureDeviceId, settings_.audio.playbackDeviceId);
     controller_->setMicrophoneGain(settings_.audio.microphoneGain);
     controller_->setMasterVolume(static_cast<float>(settings_.audio.masterVolume) / 100.0F);
+    controller_->setAudioProcessing(ToAudioProcessing(settings_.audio));
     controller_->setVideoBitrate(static_cast<double>(settings_.video.bitrateMbps) * 1000000.0);
 
     buildUi();
@@ -383,7 +416,6 @@ QWidget* MainWindow::buildRoomPage() {
     connect(micButton_, &QPushButton::toggled, this, &MainWindow::toggleMicrophone);
     connect(deafenButton_, &QPushButton::toggled, this, &MainWindow::toggleDeafen);
     connect(shareButton_, &QPushButton::toggled, this, &MainWindow::toggleSharing);
-    connect(keyframeButton_, &QPushButton::clicked, this, &MainWindow::requestKeyframeFromSelection);
     connect(restartAudioButton_, &QPushButton::clicked, this, &MainWindow::restartAudio);
     connect(settingsButton_, &QPushButton::clicked, this, &MainWindow::openSettings);
     connect(disconnectButton_, &QPushButton::clicked, this, &MainWindow::disconnectFromServer);
@@ -423,6 +455,7 @@ QWidget* MainWindow::buildRoomPage() {
         if (!controller_->requestKeyframe(id)) appendLog(QStringLiteral("Não foi possível pedir o keyframe."));
         else appendLog(QStringLiteral("Keyframe solicitado a #%1.").arg(id));
     });
+    connect(memberList_, &MemberList::watchRequested, this, &MainWindow::openStreamViewer);
 
     return page;
 }
@@ -684,10 +717,8 @@ QWidget* MainWindow::buildContent() {
     headerLayout->addWidget(statusPill_);
     headerLayout->addStretch(1);
 
-    keyframeButton_ = IconButton("Pedir keyframe ao participante selecionado", vibez::ui::icons::Glyph::Camera);
     restartAudioButton_ = IconButton("Reiniciar áudio", vibez::ui::icons::Glyph::Restart);
     headerLayout->addWidget(VerticalSeparator());
-    headerLayout->addWidget(keyframeButton_);
     headerLayout->addWidget(restartAudioButton_);
     layout->addWidget(header);
 
@@ -701,94 +732,46 @@ QWidget* MainWindow::buildContent() {
     reconnectBanner_->setVisible(false);
     layout->addWidget(reconnectBanner_);
 
-    auto* stage = new QWidget;
-    stage->setObjectName(QStringLiteral("stage"));
-    stage->setAttribute(Qt::WA_StyledBackground, true);
-    auto* stageLayout = new QVBoxLayout(stage);
-    stageLayout->setContentsMargins(12, 12, 12, 8);
-    stageLayout->setSpacing(8);
-
-    stageView_ = new vibez::ui::ScreenStage;
-    stageView_->setMinimumHeight(180);
-    connect(stageView_, &vibez::ui::ScreenStage::doubleClicked, this, &MainWindow::toggleStageFullScreen);
-    stageLayout->addWidget(stageView_, 1);
-
-    stageBar_ = new QWidget;
-    stageBar_->setObjectName(QStringLiteral("stageBar"));
-    stageBar_->setAttribute(Qt::WA_StyledBackground, true);
-    auto* stageBarLayout = new QHBoxLayout(stageBar_);
-    stageBarLayout->setContentsMargins(10, 6, 10, 6);
-    stageBarLayout->setSpacing(6);
-    stageInfo_ = new QLabel(QStringLiteral("Nenhuma transmissão"));
-    stageInfo_->setObjectName(QStringLiteral("hint"));
-
-    const auto makeModeButton = [stageBarLayout](const QString& text, const QString& tooltip) {
-        auto* button = new QPushButton(text);
-        button->setObjectName(QStringLiteral("ghostButton"));
-        button->setCheckable(true);
-        button->setToolTip(tooltip);
-        button->setCursor(Qt::PointingHandCursor);
-        button->setFixedHeight(24);
-        stageBarLayout->addWidget(button);
-        return button;
-    };
-    const auto makeStageButton = [stageBarLayout](const QString& tooltip, const vibez::ui::icons::Glyph glyph) {
-        QPushButton* button = IconButton(tooltip.toStdString(), glyph);
-        button->setCheckable(true);
-        button->setFixedSize(24, 24);
-        button->setIconSize(QSize(14, 14));
-        stageBarLayout->addWidget(button);
-        return button;
-    };
-
-    stageBarLayout->addWidget(stageInfo_, 1);
-    stageFitButton_ = makeModeButton(QStringLiteral("Ajustar"),
-                                     QStringLiteral("Ajustar: a tela inteira cabe na janela"));
-    stageFillButton_ = makeModeButton(QStringLiteral("Preencher"),
-                                      QStringLiteral("Preencher: ocupa a janela, cortando as bordas"));
-    stageActualButton_ = makeModeButton(QStringLiteral("1:1"),
-                                        QStringLiteral("Tamanho real, sem escala"));
-    stageFitButton_->setChecked(true);
-    stageBarLayout->addWidget(VerticalSeparator());
-    stagePipButton_ = makeStageButton(QStringLiteral("Janela flutuante (PiP)"), vibez::ui::icons::Glyph::Pip);
-    stageFullScreenButton_ = makeStageButton(QStringLiteral("Tela cheia (F11)"),
-                                             vibez::ui::icons::Glyph::Fullscreen);
-    connect(stageFitButton_, &QPushButton::clicked, this, [this] { setStageMode(vibez::ui::ScreenStage::Mode::Fit); });
-    connect(stageFillButton_, &QPushButton::clicked, this, [this] { setStageMode(vibez::ui::ScreenStage::Mode::Fill); });
-    connect(stageActualButton_, &QPushButton::clicked, this, [this] { setStageMode(vibez::ui::ScreenStage::Mode::Actual); });
-    connect(stagePipButton_, &QPushButton::clicked, this, &MainWindow::toggleStagePip);
-    connect(stageFullScreenButton_, &QPushButton::clicked, this, &MainWindow::toggleStageFullScreen);
-    stageBarLayout->addWidget(VerticalSeparator());
-
-    stageVolumeLabel_ = new QLabel(QStringLiteral("100%"));
-    stageVolumeLabel_->setObjectName(QStringLiteral("hint"));
-    stageVolume_ = new QSlider(Qt::Horizontal);
-    stageVolume_->setRange(0, 150);
-    stageVolume_->setValue(100);
-    stageVolume_->setFixedWidth(120);
-    stageVolume_->setToolTip(QStringLiteral("Volume do som da tela transmitida"));
-    connect(stageVolume_, &QSlider::valueChanged, this, [this](const int percent) {
-        stageVolumeLabel_->setText(QStringLiteral("%1%").arg(percent));
-        if (viewingUserId_ == 0) return;
-        userScreenVolumes_.insert(viewingUserId_, percent);
-        controller_->setUserScreenVolume(viewingUserId_, static_cast<float>(percent) / 100.0F);
-        rememberUserAudio(viewingUserId_);
+    // Banner shown above the chat while someone in the channel is sharing and
+    // no viewer is open. Clicking a participant card does the same thing; the
+    // banner makes a new stream discoverable without a permanent stage.
+    shareBanner_ = new QWidget;
+    shareBanner_->setObjectName(QStringLiteral("shareBanner"));
+    shareBanner_->setAttribute(Qt::WA_StyledBackground, true);
+    auto* shareBannerLayout = new QHBoxLayout(shareBanner_);
+    shareBannerLayout->setContentsMargins(16, 8, 16, 8);
+    shareBannerLayout->setSpacing(10);
+    auto* broadcastIcon = new QLabel;
+    broadcastIcon->setPixmap(vibez::ui::icons::pixmap(vibez::ui::icons::Glyph::Broadcast,
+                                                      QColor(vibez::ui::theme::kGreen), 16));
+    shareBannerLabel_ = new QLabel;
+    shareBannerLabel_->setObjectName(QStringLiteral("hint"));
+    shareBannerCombo_ = new QComboBox;
+    shareBannerCombo_->setObjectName(QStringLiteral("sharerCombo"));
+    shareBannerCombo_->setMinimumWidth(160);
+    shareBannerCombo_->setToolTip(QStringLiteral("Escolher quem está compartilhando"));
+    shareBannerCombo_->setVisible(false);
+    shareBannerButton_ = new QPushButton(QStringLiteral("Assistir"));
+    shareBannerButton_->setObjectName(QStringLiteral("primaryButton"));
+    shareBannerButton_->setCursor(Qt::PointingHandCursor);
+    shareBannerButton_->setToolTip(QStringLiteral("Abrir a transmissão escolhida"));
+    shareBannerLayout->addWidget(broadcastIcon);
+    shareBannerLayout->addWidget(shareBannerLabel_, 1);
+    shareBannerLayout->addWidget(shareBannerCombo_);
+    shareBannerLayout->addWidget(shareBannerButton_);
+    shareBanner_->setVisible(false);
+    connect(shareBannerButton_, &QPushButton::clicked, this, [this] {
+        if (!shareBannerCombo_) return;
+        const quint32 id = shareBannerCombo_->currentData().toUInt();
+        if (id != 0) openStreamViewer(id);
     });
-    // Slider drags fire valueChanged continuously; persist once the user lets go.
-    connect(stageVolume_, &QSlider::sliderReleased, this, [this] { settings_.Save(); });
-    auto* volumeIcon = new QLabel;
-    volumeIcon->setPixmap(vibez::ui::icons::pixmap(vibez::ui::icons::Glyph::Speaker,
-                                                   QColor(vibez::ui::theme::kMutedDim), 14));
-    stageBarLayout->addWidget(volumeIcon);
-    stageBarLayout->addWidget(stageVolume_);
-    stageBarLayout->addWidget(stageVolumeLabel_);
-    stageBar_->setVisible(false);
-    stageLayout->addWidget(stageBar_);
+    layout->addWidget(shareBanner_);
 
-    // F11 mirrors the header button and works while the stage has focus.
+    // F11 mirrors the viewer button and works while the viewer or the room has
+    // focus. With no viewer open it simply explains that there is nothing to
+    // expand.
     auto* fullScreenShortcut = new QShortcut(QKeySequence(Qt::Key_F11), this);
     connect(fullScreenShortcut, &QShortcut::activated, this, &MainWindow::toggleStageFullScreen);
-    refreshStageButtons();
 
     auto* chatPanel = new QWidget;
     chatPanel->setObjectName(QStringLiteral("chatPanel"));
@@ -885,8 +868,7 @@ QWidget* MainWindow::buildContent() {
     composerLayout->addWidget(sendButton);
     chatLayout->addWidget(composer);
 
-    layout->addWidget(stage, 3);
-    layout->addWidget(chatPanel, 2);
+    layout->addWidget(chatPanel, 1);
 
     return content;
 }
@@ -1153,23 +1135,22 @@ void MainWindow::onUsersChanged() {
         }
     }
 
-    // The stream we are watching may have ended; clear the stage instead of
+    // The stream we are watching may have ended: close the viewer instead of
     // leaving a frozen last frame behind (and close the extra windows).
     if (viewingUserId_ != 0) {
-        const bool stillSharing = std::any_of(users.begin(), users.end(), [this](const auto& user) {
-            return user.id == viewingUserId_ && user.sharing;
+        const auto watched = std::find_if(users.begin(), users.end(), [this](const auto& user) {
+            return user.id == viewingUserId_;
         });
-        if (!stillSharing) {
-            viewingUserId_ = 0;
-            stageBar_->setVisible(false);
-            stageInfo_->setText(QStringLiteral("Nenhuma transmissão"));
-            stageView_->clearFrame(QStringLiteral("A transmissão terminou."));
-            closeStageWindows();
-            refreshStageButtons();
+        if (watched == users.end() || !watched->sharing) {
+            const QString name = watched == users.end() ? QString() : QString::fromStdString(watched->name);
+            appendLog(name.isEmpty() ? QStringLiteral("A transmissão terminou.")
+                                     : QStringLiteral("A transmissão de %1 terminou.").arg(name));
+            closeStreamViewer();
         }
     }
 
     applySavedUserAudio();
+    refreshShareBanner();
     refreshMemberList();
 }
 
@@ -1563,15 +1544,20 @@ void MainWindow::toggleSharing(const bool sharing) {
         sharedScreen_ = nullptr;
 
         QString captureError;
-        const bool wgc = screenCapture_.Start(shareSource_, shareFps_, captureError);
+        // The GPU toggle only applies to monitor capture: a single window can
+        // only be captured through Windows Graphics Capture, so the GDI path
+        // is never offered for it.
+        const bool gpuCapture = settings_.video.captureGpu;
+        const bool wgc = (gpuCapture || shareSource_.kind != vibez::capture::Source::Kind::Monitor) &&
+                         screenCapture_.Start(shareSource_, shareFps_, captureError);
         QSize size;
         if (wgc) {
             size = vibez::capture::SourceSize(shareSource_);
             appendLog(QStringLiteral("Compartilhando %1 · captura pelo Windows Graphics Capture.")
                           .arg(vibez::capture::DescribeSource(shareSource_)));
         } else if (shareSource_.kind == vibez::capture::Source::Kind::Monitor) {
-            // GDI fallback: old Windows builds (or a machine where the capture
-            // feature policy blocks WGC) keep sharing exactly as before.
+            // GDI fallback: old Windows builds, a blocked capture policy or the
+            // user disabling the GPU acceleration keep sharing working.
             QScreen* screen = nullptr;
             const auto monitors = vibez::capture::ListMonitors();
             for (const auto& monitor : monitors) {
@@ -1593,8 +1579,10 @@ void MainWindow::toggleSharing(const bool sharing) {
             }
             sharedScreen_ = screen;
             size = screen->size();
-            appendLog(QStringLiteral("Captura pela tela %1 (%2); Windows Graphics Capture indisponível: %3")
-                          .arg(screen->name(), QStringLiteral("GDI"), captureError));
+            const QString reason = gpuCapture
+                                       ? QStringLiteral("Windows Graphics Capture indisponível: %1").arg(captureError)
+                                       : QStringLiteral("aceleração de hardware desativada nas configurações");
+            appendLog(QStringLiteral("Captura pela tela %1 (GDI); %2.").arg(screen->name(), reason));
         } else {
             appendLog(QStringLiteral("Não foi possível capturar essa janela: %1").arg(captureError));
             const QSignalBlocker blocker(shareButton_);
@@ -1735,40 +1723,141 @@ void MainWindow::captureScreenFrame() {
 }
 
 void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& jpeg) {
+    // Only the stream the user chose is decoded and painted. Other senders are
+    // ignored until a participant card or the banner opens their viewer, which
+    // keeps the client cheap when several people share at once.
+    if (!streamViewer_ || senderId == 0 || senderId != viewingUserId_) return;
+
     QImage image;
     if (!image.loadFromData(jpeg, "JPG")) return;
 
-    // The header only changes when the sender changes; repainting the same text
-    // on every frame is wasted work at 60 fps.
-    if (stageBar_ && (!stageBar_->isVisible() || senderId != viewingUserId_)) {
-        QString name = QStringLiteral("Participante #%1").arg(senderId);
-        for (const auto& user : controller_->users()) {
-            if (user.id == senderId) {
-                name = QString::fromStdString(user.name);
-                break;
-            }
-        }
-        stageInfo_->setText(QStringLiteral("Assistindo à tela de %1").arg(name));
-        const auto saved = userScreenVolumes_.constFind(senderId);
-        {
-            const QSignalBlocker blocker(stageVolume_);
-            stageVolume_->setValue(saved != userScreenVolumes_.constEnd() ? saved.value() : 100);
-        }
-        stageVolumeLabel_->setText(QStringLiteral("%1%").arg(stageVolume_->value()));
-        stageBar_->setVisible(true);
-    }
-
-    viewingUserId_ = senderId;
     // Keep the native image: ScreenStage scales while painting, so full screen
     // and window resizes never resample an already-shrunk frame.
-    stageView_->setFrame(image);
-    pushStageFrame();
-    refreshStageButtons();
+    streamViewer_->setFrame(image);
+    pushViewerFrame();
+}
+
+void MainWindow::openStreamViewer(const quint32 userId) {
+    if (userId == 0 || userId == controller_->sessionId()) return;
+
+    const auto& users = controller_->users();
+    const auto found = std::find_if(users.begin(), users.end(),
+                                    [userId](const auto& user) { return user.id == userId; });
+    if (found == users.end() || !found->sharing) {
+        appendLog(QStringLiteral("Esse participante não está compartilhando a tela."));
+        return;
+    }
+    const QString name = QString::fromStdString(found->name);
+
+    if (streamViewer_ && viewingUserId_ == userId) {
+        streamViewer_->present();
+        return;
+    }
+
+    const bool switching = streamViewer_ != nullptr;
+    if (!streamViewer_) {
+        streamViewer_ = new vibez::ui::ScreenViewer(this);
+        connect(streamViewer_, &vibez::ui::ScreenViewer::dismissed, this, &MainWindow::closeStreamViewer);
+        connect(streamViewer_, &vibez::ui::ScreenViewer::sharerSelected, this, &MainWindow::openStreamViewer);
+        connect(streamViewer_, &vibez::ui::ScreenViewer::screenVolumeChanged, this,
+                [this](const quint32 id, const int percent) {
+                    if (id == 0) return;
+                    userScreenVolumes_.insert(id, percent);
+                    controller_->setUserScreenVolume(id, static_cast<float>(percent) / 100.0F);
+                    rememberUserAudio(id);
+                });
+        connect(streamViewer_, &vibez::ui::ScreenViewer::volumeCommitted, this, [this] { settings_.Save(); });
+        connect(streamViewer_, &vibez::ui::ScreenViewer::keyframeRequested, this, [this](const quint32 id) {
+            if (id == 0) return;
+            if (controller_->requestKeyframe(id)) appendLog(QStringLiteral("Keyframe solicitado a #%1.").arg(id));
+            else appendLog(QStringLiteral("Não foi possível pedir o keyframe."));
+        });
+        connect(streamViewer_, &vibez::ui::ScreenViewer::modeChanged, this,
+                [this](const vibez::ui::ScreenStage::Mode mode) { setStageMode(mode); });
+        connect(streamViewer_, &vibez::ui::ScreenViewer::fullScreenRequested, this,
+                &MainWindow::toggleStageFullScreen);
+        connect(streamViewer_, &vibez::ui::ScreenViewer::pipRequested, this, &MainWindow::toggleStagePip);
+    }
+
+    viewingUserId_ = userId;
+    streamViewer_->setSharers(SharingParticipants(users, controller_->sessionId()), userId);
+    streamViewer_->setActive(userId, name);
+    streamViewer_->setScreenVolume(userScreenVolumes_.value(userId, 100));
+    streamViewer_->setMode(stageMode_);
+    const QString waiting = switching ? QStringLiteral("Trocando de transmissão…")
+                                      : QStringLiteral("Aguardando o primeiro quadro da transmissão…");
+    streamViewer_->clearFrame(waiting);
+    // The mirrored windows belong to the previous stream; never leave a stale
+    // frame there while the new keyframe is on its way.
+    if (stageFullScreen_) stageFullScreen_->stage()->clearFrame(waiting);
+    if (stagePip_) stagePip_->stage()->clearFrame(waiting);
+    streamViewer_->present();
+
+    // A viewer that just opened has no decoder state; ask for a full frame now.
+    if (!controller_->requestKeyframe(userId)) {
+        appendLog(QStringLiteral("Não foi possível pedir o keyframe a %1.").arg(name));
+    }
+    refreshShareBanner();
+    refreshMemberList();
+}
+
+void MainWindow::closeStreamViewer() {
+    if (streamViewer_) {
+        vibez::ui::ScreenViewer* viewer = streamViewer_;
+        streamViewer_ = nullptr;
+        // The window may be closing because of its own closeEvent; disconnect
+        // first so hiding and deleting it cannot re-enter this method.
+        disconnect(viewer, nullptr, this, nullptr);
+        viewer->hide();
+        viewer->deleteLater();
+    }
+    viewingUserId_ = 0;
+    closeStageWindows();
+    refreshShareBanner();
+    refreshMemberList();
+}
+
+void MainWindow::refreshShareBanner() {
+    if (!shareBanner_ || !shareBannerCombo_) return;
+
+    const auto sharers = SharingParticipants(controller_->users(), controller_->sessionId());
+    if (streamViewer_) {
+        streamViewer_->setSharers(sharers, viewingUserId_);
+        shareBanner_->setVisible(false);
+        return;
+    }
+    if (sharers.isEmpty()) {
+        shareBanner_->setVisible(false);
+        shareBannerCombo_->clear();
+        return;
+    }
+
+    if (sharers.size() == 1) {
+        shareBannerLabel_->setText(QStringLiteral("%1 está compartilhando a tela.").arg(sharers.front().name));
+    } else {
+        shareBannerLabel_->setText(QStringLiteral("%1 e mais %2 estão compartilhando a tela.")
+                                       .arg(sharers.front().name)
+                                       .arg(sharers.size() - 1));
+    }
+
+    const quint32 previous = shareBannerCombo_->currentData().toUInt();
+    {
+        const QSignalBlocker blocker(shareBannerCombo_);
+        shareBannerCombo_->clear();
+        for (const auto& sharer : sharers) {
+            shareBannerCombo_->addItem(sharer.name, sharer.id);
+        }
+        int index = shareBannerCombo_->findData(previous);
+        if (index < 0) index = 0;
+        shareBannerCombo_->setCurrentIndex(index);
+    }
+    shareBannerCombo_->setVisible(sharers.size() > 1);
+    shareBanner_->setVisible(true);
 }
 
 void MainWindow::setStageMode(const vibez::ui::ScreenStage::Mode mode, const bool remember) {
-    if (!stageView_) return;
-    stageView_->setMode(mode);
+    stageMode_ = mode;
+    if (streamViewer_) streamViewer_->setMode(mode);
     if (stageFullScreen_) stageFullScreen_->stage()->setMode(mode);
     if (stagePip_) stagePip_->stage()->setMode(mode);
     if (remember) {
@@ -1778,18 +1867,20 @@ void MainWindow::setStageMode(const vibez::ui::ScreenStage::Mode mode, const boo
             settings_.Save();
         }
     }
-    refreshStageButtons();
 }
 
 void MainWindow::toggleStageFullScreen() {
-    if (!stageView_) return;
+    if (!streamViewer_) {
+        appendLog(QStringLiteral("Abra a transmissão de um participante primeiro."));
+        return;
+    }
     if (stageFullScreen_) {
         // Toggling from the button closes; Esc/F11 inside the window also close.
         stageFullScreen_->close();
         return;
     }
-    if (!stageView_->hasFrame()) {
-        appendLog(QStringLiteral("Nada está sendo transmitido no momento."));
+    if (!streamViewer_->hasFrame()) {
+        appendLog(QStringLiteral("Ainda não chegou nenhum quadro da transmissão."));
         return;
     }
 
@@ -1799,40 +1890,43 @@ void MainWindow::toggleStageFullScreen() {
 
     auto* window = new vibez::ui::StageWindow(vibez::ui::StageWindow::Role::FullScreen, this);
     stageFullScreen_ = window;
-    window->stage()->setMode(stageView_->mode());
-    window->stage()->setFrame(stageView_->frame());
+    window->stage()->setMode(streamViewer_->mode());
+    window->stage()->setFrame(streamViewer_->stage()->frame());
     connect(window, &vibez::ui::StageWindow::dismissed, this, [this, window] {
         if (stageFullScreen_ == window) stageFullScreen_ = nullptr;
         window->deleteLater();
-        refreshStageButtons();
+        if (streamViewer_) streamViewer_->setFullScreenActive(false);
     });
     window->present();
-    refreshStageButtons();
+    streamViewer_->setFullScreenActive(true);
 }
 
 void MainWindow::toggleStagePip() {
-    if (!stageView_) return;
+    if (!streamViewer_) {
+        appendLog(QStringLiteral("Abra a transmissão de um participante primeiro."));
+        return;
+    }
     if (stagePip_) {
         stagePip_->close();
         return;
     }
-    if (!stageView_->hasFrame()) {
-        appendLog(QStringLiteral("Nada está sendo transmitido no momento."));
+    if (!streamViewer_->hasFrame()) {
+        appendLog(QStringLiteral("Ainda não chegou nenhum quadro da transmissão."));
         return;
     }
     if (stageFullScreen_) stageFullScreen_->close();
 
     auto* window = new vibez::ui::StageWindow(vibez::ui::StageWindow::Role::Pip, this);
     stagePip_ = window;
-    window->stage()->setMode(stageView_->mode());
-    window->stage()->setFrame(stageView_->frame());
+    window->stage()->setMode(streamViewer_->mode());
+    window->stage()->setFrame(streamViewer_->stage()->frame());
     connect(window, &vibez::ui::StageWindow::dismissed, this, [this, window] {
         if (stagePip_ == window) stagePip_ = nullptr;
         window->deleteLater();
-        refreshStageButtons();
+        if (streamViewer_) streamViewer_->setPipActive(false);
     });
     window->present();
-    refreshStageButtons();
+    streamViewer_->setPipActive(true);
 }
 
 void MainWindow::closeStageWindows() {
@@ -1847,45 +1941,13 @@ void MainWindow::closeStageWindows() {
     };
     closeWindow(stageFullScreen_);
     closeWindow(stagePip_);
-    refreshStageButtons();
 }
 
-void MainWindow::pushStageFrame() {
-    if (!stageView_ || !stageView_->hasFrame()) return;
-    const QImage& image = stageView_->frame();
+void MainWindow::pushViewerFrame() {
+    if (!streamViewer_ || !streamViewer_->hasFrame()) return;
+    const QImage& image = streamViewer_->stage()->frame();
     if (stageFullScreen_) stageFullScreen_->stage()->setFrame(image);
     if (stagePip_) stagePip_->stage()->setFrame(image);
-}
-
-void MainWindow::refreshStageButtons() {
-    if (!stageView_ || !stageFitButton_) return;
-    const auto mode = stageView_->mode();
-    stageFitButton_->setChecked(mode == vibez::ui::ScreenStage::Mode::Fit);
-    stageFillButton_->setChecked(mode == vibez::ui::ScreenStage::Mode::Fill);
-    stageActualButton_->setChecked(mode == vibez::ui::ScreenStage::Mode::Actual);
-
-    const bool hasFrame = stageView_->hasFrame();
-    stagePipButton_->setEnabled(hasFrame);
-    stageFullScreenButton_->setEnabled(hasFrame);
-    stagePipButton_->setChecked(stagePip_ != nullptr);
-    stageFullScreenButton_->setChecked(stageFullScreen_ != nullptr);
-}
-
-void MainWindow::requestKeyframeFromSelection() {
-    const quint32 userId = memberList_ ? memberList_->selectedUserId() : 0U;
-    if (userId == 0) {
-        appendLog(QStringLiteral("Selecione um participante para pedir um keyframe."));
-        return;
-    }
-    if (userId == controller_->sessionId()) {
-        appendLog(QStringLiteral("Selecione outro participante."));
-        return;
-    }
-    if (!controller_->requestKeyframe(userId)) {
-        appendLog(QStringLiteral("Não foi possível pedir o keyframe."));
-    } else {
-        appendLog(QStringLiteral("Keyframe solicitado a #%1.").arg(userId));
-    }
 }
 
 void MainWindow::restartAudio() {
@@ -1996,6 +2058,7 @@ void MainWindow::applySettings(const vibez::ui::AppSettings& previous) {
     controller_->setAudioDevices(settings_.audio.captureDeviceId, settings_.audio.playbackDeviceId);
     controller_->setMicrophoneGain(settings_.audio.microphoneGain);
     controller_->setMasterVolume(static_cast<float>(settings_.audio.masterVolume) / 100.0F);
+    controller_->setAudioProcessing(ToAudioProcessing(settings_.audio));
     if (controller_->isRunning()) {
         QString error;
         const bool applied = controller_->applyAudioDevices(settings_.audio.captureDeviceId,
@@ -2458,6 +2521,10 @@ void MainWindow::clearRoom() {
     screenCapture_.Stop();
     sharedScreen_ = nullptr;
     forceKeyframe_ = false;
+    // Close any viewer and extra windows first: their refresh helpers read the
+    // current presence, which is still valid here. The saved presentation is
+    // kept so the next stream reopens with the same fit/fill/1:1 choice.
+    closeStreamViewer();
     channelList_->clear();
     memberList_->setMembers({});
     memberCount_->setText(QStringLiteral("0"));
@@ -2477,17 +2544,8 @@ void MainWindow::clearRoom() {
     headerChannel_->setText(QStringLiteral("Nenhum canal"));
     voiceStatus_->setText(QStringLiteral("Não conectado à voz"));
     localLevel_->setValue(0);
-    viewingUserId_ = 0;
-    stageBar_->setVisible(false);
-    stageInfo_->setText(QStringLiteral("Nenhuma transmissão"));
-    stageVolume_->setValue(100);
-    stageVolumeLabel_->setText(QStringLiteral("100%"));
-    closeStageWindows();
-    stageView_->clearFrame(QStringLiteral("Nenhuma tela sendo recebida.\n"
-                                          "Escolha \"Compartilhar\" para transmitir a sua."));
-    stageView_->resetZoom();
-    // Keep the saved presentation (and do not touch the preference) — there is
-    // simply nothing to show until the next stream.
+    if (shareBanner_) shareBanner_->setVisible(false);
+    if (shareBannerCombo_) shareBannerCombo_->clear();
     setStageMode(StageModeFromName(settings_.stage.mode), false);
     userAudioApplied_.clear();
     setChatMode(false);

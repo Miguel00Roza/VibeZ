@@ -15,11 +15,13 @@
 namespace vibez::ui {
 class ChatInput;
 class MemberList;
+class ScreenViewer;
 class SettingsDialog;
 class StageWindow;
 class TrayController;
 }
 class SessionController;
+class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -106,21 +108,21 @@ private:
     // Stops the timer and the capture backend without touching the announced
     // sharing state; used by the stop path, clearRoom and the close handler.
     void releaseCapture();
-    void requestKeyframeFromSelection();
     void restartAudio();
     void captureScreenFrame();
     void onVideoFrameReceived(quint32 senderId, const QByteArray& jpeg);
 
-    // Stage presentation: fit/fill/1:1, zoom, full screen and PiP. The extra
-    // windows reuse the same frame, so they only appear when a screen is live.
-    // `remember` persists the choice; the automatic reset when a stream ends
-    // must not overwrite the user's preference.
+    // Participant-centric screen viewing: clicking a sharer (or the banner)
+    // opens one pop-out window, and only that stream is decoded and drawn.
+    // Full screen and PiP mirror the same frame in auxiliary windows.
+    void openStreamViewer(quint32 userId);
+    void closeStreamViewer();
+    void refreshShareBanner();
     void setStageMode(vibez::ui::ScreenStage::Mode mode, bool remember = true);
     void toggleStageFullScreen();
     void toggleStagePip();
     void closeStageWindows();
-    void pushStageFrame();
-    void refreshStageButtons();
+    void pushViewerFrame();
 
     void refreshMemberList();
     void updateLevels();
@@ -211,19 +213,13 @@ private:
     QPlainTextEdit* logView_{};
     QLabel* typingStatus_{};
     vibez::ui::ChatInput* chatInput_{};
-    vibez::ui::ScreenStage* stageView_{};
-    QWidget* stageBar_{};
-    QLabel* stageInfo_{};
-    QSlider* stageVolume_{};
-    QLabel* stageVolumeLabel_{};
-    QPushButton* stageFitButton_{};
-    QPushButton* stageFillButton_{};
-    QPushButton* stageActualButton_{};
-    QPushButton* stagePipButton_{};
-    QPushButton* stageFullScreenButton_{};
+    QWidget* shareBanner_{};
+    QLabel* shareBannerLabel_{};
+    QComboBox* shareBannerCombo_{};
+    QPushButton* shareBannerButton_{};
+    vibez::ui::ScreenViewer* streamViewer_{};
     vibez::ui::StageWindow* stageFullScreen_{};
     vibez::ui::StageWindow* stagePip_{};
-    QPushButton* keyframeButton_{};
     QPushButton* restartAudioButton_{};
     QLabel* audioLabel_{};
 
@@ -241,6 +237,7 @@ private:
     // Channel the user actually joined; restored after an automatic reconnect.
     quint32 currentChannelId_{};
     quint32 viewingUserId_{};
+    vibez::ui::ScreenStage::Mode stageMode_{vibez::ui::ScreenStage::Mode::Fit};
     bool inRoom_{};
     bool muted_{};
     bool deafened_{};

@@ -49,6 +49,7 @@ struct VoiceEngine::Impl {
     WasapiCapture loopback;
     WasapiPlayback playback;
     AudioMixer mixer{96000};
+    MicProcessor micProcessor;
     BlockingQueue<CapturedFrame> encodeQueue{32};
     std::atomic_bool running{};
     std::atomic_bool stopping{};
@@ -58,6 +59,8 @@ struct VoiceEngine::Impl {
     std::atomic_bool playbackRunning{};
     std::atomic<float> microphoneGain{1.0F};
     std::atomic_bool systemAudioEnabled{};
+    // Read from the playback thread, written by the UI thread.
+    std::atomic_bool echoCancellationEnabled{true};
     std::atomic<float> localLevel{};
     std::atomic<std::uint64_t> receivedPackets{};
     std::atomic<std::uint64_t> receivedSystemPackets{};
@@ -118,8 +121,8 @@ struct VoiceEngine::Impl {
         captured.samples.assign(frame.begin(), frame.end());
         captured.timestamp = timestamp;
         captured.systemAudio = systemAudio;
-        // Gain is applied here, once, so the level meter shows what is actually
-        // encoded and sent.
+        // Manual gain is applied before the DSP chain so the level meter in the
+        // encode thread reflects what is actually sent after processing.
         if (!systemAudio) {
             const float gain = microphoneGain.load();
             if (gain != 1.0F) {
@@ -128,7 +131,6 @@ struct VoiceEngine::Impl {
                     sample = static_cast<std::int16_t>(std::clamp(scaled, -32768.0F, 32767.0F));
                 }
             }
-            localLevel.store(RmsLevel(captured.samples));
         }
         (void)encodeQueue.TryPush(std::move(captured));
     }
@@ -151,6 +153,7 @@ struct VoiceEngine::Impl {
             users.clear();
         }
         mixer.Reset();
+        micProcessor.Reset();
         systemAudioEnabled.store(false);
     }
 
@@ -169,8 +172,11 @@ struct VoiceEngine::Impl {
                         encoded.sequence = systemSequence.fetch_add(1);
                         encoded.payload = systemEncoder->Encode(frame.samples);
                     } else {
+                        std::vector<std::int16_t> processed(frame.samples.size());
+                        micProcessor.Process(frame.samples, processed);
+                        localLevel.store(RmsLevel(processed));
                         encoded.sequence = micSequence.fetch_add(1);
-                        encoded.payload = micEncoder->Encode(frame.samples);
+                        encoded.payload = micEncoder->Encode(processed);
                     }
                 } catch (...) {
                     SetError("Falha ao codificar áudio (Opus).");
@@ -228,8 +234,10 @@ bool VoiceEngine::Start(const AudioConfig& config, SendCallback send, std::strin
     impl_->CloseWorkers();
     impl_->config = config;
     impl_->microphoneMuted.store(config.microphoneMuted);
+    impl_->echoCancellationEnabled.store(config.processing.echoCancellation);
     impl_->systemAudioEnabled.store(false);
     impl_->mixer.SetMasterVolume(config.masterVolume);
+    impl_->micProcessor.Configure(kSampleRate, kFrameSamples, config.processing);
     impl_->micSequence.store(0);
     impl_->systemSequence.store(0);
     impl_->receivedPackets.store(0);
@@ -266,6 +274,10 @@ bool VoiceEngine::Start(const AudioConfig& config, SendCallback send, std::strin
                 // Mixing first keeps every jitter buffer draining at the normal
                 // rate; deafen only discards the result.
                 if (impl_->deafened.load()) std::fill(samples.begin(), samples.end(), std::int16_t{0});
+                // The echo canceller needs exactly what the speakers receive.
+                if (impl_->echoCancellationEnabled.load()) {
+                    impl_->micProcessor.PushPlaybackReference(samples);
+                }
             }, playbackError)) {
             impl_->playbackRunning.store(false);
             impl_->SetPlaybackError(playbackError.empty() ? "falha ao abrir a saída de áudio" : playbackError);
@@ -356,6 +368,12 @@ void VoiceEngine::SetMicrophoneGain(const float gain) {
 }
 
 float VoiceEngine::MicrophoneGain() const noexcept { return impl_->microphoneGain.load(); }
+
+void VoiceEngine::SetAudioProcessing(const AudioProcessingSettings& settings) {
+    impl_->config.processing = settings;
+    impl_->echoCancellationEnabled.store(settings.echoCancellation);
+    impl_->micProcessor.SetSettings(settings);
+}
 
 void VoiceEngine::SetMasterVolume(const float volume) {
     impl_->config.masterVolume = std::clamp(volume, 0.0F, 1.0F);

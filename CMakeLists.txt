@@ -8,7 +8,7 @@ if(NOT VIBEZ_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "version.txt must contain a semantic version such as 0.4.0")
 endif()
 
-project(VibeZ VERSION ${VIBEZ_VERSION} LANGUAGES CXX)
+project(VibeZ VERSION ${VIBEZ_VERSION} LANGUAGES C CXX)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/common/Version.hpp.in"
@@ -104,9 +104,39 @@ target_compile_features(vibez_protocol PUBLIC cxx_std_20)
 # Windows client (Qt GUI, console client and the WASAPI audio stack)
 # ---------------------------------------------------------------------------
 if(VIBEZ_BUILD_CLIENT)
+    # SpeexDSP is vendored (BSD-3-Clause) so clean clones build the audio
+    # processing without depending on a working vcpkg instance. Only the
+    # floating-point echo canceller / preprocessor sources are compiled.
+    add_library(vibez_speexdsp STATIC
+        third_party/speexdsp/libspeexdsp/buffer.c
+        third_party/speexdsp/libspeexdsp/fftwrap.c
+        third_party/speexdsp/libspeexdsp/filterbank.c
+        third_party/speexdsp/libspeexdsp/jitter.c
+        third_party/speexdsp/libspeexdsp/mdf.c
+        third_party/speexdsp/libspeexdsp/preprocess.c
+        third_party/speexdsp/libspeexdsp/resample.c
+        third_party/speexdsp/libspeexdsp/scal.c
+        third_party/speexdsp/libspeexdsp/smallft.c
+    )
+    target_include_directories(vibez_speexdsp PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/speexdsp/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/speexdsp/libspeexdsp"
+    )
+    target_compile_definitions(vibez_speexdsp PRIVATE
+        FLOATING_POINT USE_SMALLFT USE_SSE USE_SSE2 EXPORT=
+    )
+    if(MSVC)
+        target_compile_options(vibez_speexdsp PRIVATE /W0)
+    else()
+        target_compile_options(vibez_speexdsp PRIVATE -w)
+    endif()
+    set_target_properties(vibez_speexdsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
     add_library(vibez_audio
         client/audio/AudioFormat.cpp
         client/audio/AudioMixer.cpp
+        client/audio/MicProcessor.cpp
+        client/audio/MicProcessor.hpp
         client/audio/OpusCodec.cpp
         client/audio/WasapiCapture.cpp
         client/audio/WasapiDevices.cpp
@@ -114,7 +144,7 @@ if(VIBEZ_BUILD_CLIENT)
         client/audio/VoiceEngine.cpp
     )
     target_include_directories(vibez_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(vibez_audio PUBLIC ${VIBEZ_OPUS_TARGET} ole32 uuid mmdevapi propsys avrt)
+    target_link_libraries(vibez_audio PUBLIC ${VIBEZ_OPUS_TARGET} vibez_speexdsp ole32 uuid mmdevapi propsys avrt)
     target_compile_options(vibez_audio PRIVATE /W4 /permissive- /Zc:__cplusplus)
 
     add_library(vibez_net
@@ -169,6 +199,8 @@ if(VIBEZ_BUILD_CLIENT)
         client/ui/PresenceDiff.hpp
         client/ui/ScreenStage.cpp
         client/ui/ScreenStage.hpp
+        client/ui/ScreenViewer.cpp
+        client/ui/ScreenViewer.hpp
         client/ui/SettingsStore.cpp
         client/ui/SettingsStore.hpp
         client/ui/SettingsDialog.cpp

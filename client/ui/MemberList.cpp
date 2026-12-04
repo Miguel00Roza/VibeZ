@@ -99,6 +99,12 @@ public:
             shareIcon->setPixmap(icons::pixmap(icons::Glyph::Monitor, QColor(theme::kGreen), 13));
             shareIcon->setToolTip(QStringLiteral("Compartilhando a tela"));
             nameRow->addWidget(shareIcon);
+            if (!member.isSelf) {
+                auto* live = new QLabel(QStringLiteral("AO VIVO"));
+                live->setObjectName(QStringLiteral("liveBadge"));
+                live->setToolTip(QStringLiteral("Clique para assistir à transmissão"));
+                nameRow->addWidget(live);
+            }
         }
         nameRow->addStretch(1);
         textColumn->addLayout(nameRow);
@@ -109,6 +115,10 @@ public:
 
         layout->addLayout(textColumn, 1);
         setFixedHeight(46);
+        if (member.sharing && !member.isSelf) {
+            setCursor(Qt::PointingHandCursor);
+            setToolTip(QStringLiteral("Clique para assistir à transmissão de %1").arg(member.name));
+        }
     }
 
     void setLevel(const float level) {
@@ -138,6 +148,15 @@ MemberList::MemberList(QWidget* parent) : QListWidget(parent) {
     setFocusPolicy(Qt::NoFocus);
     setSpacing(0);
     connect(this, &QListWidget::customContextMenuRequested, this, &MemberList::showContextMenu);
+    // Clicking a live participant opens their stream; the banner and the context
+    // menu offer the same action. Non-sharers only select the row as before.
+    connect(this, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+        if (!item) return;
+        const quint32 userId = item->data(Qt::UserRole).toUInt();
+        const auto found = std::find_if(members_.begin(), members_.end(),
+                                        [userId](const MemberView& member) { return member.id == userId; });
+        if (found != members_.end() && found->sharing && !found->isSelf) emit watchRequested(userId);
+    });
 }
 
 void MemberList::setMembers(const std::vector<MemberView>& members) {
@@ -213,6 +232,10 @@ void MemberList::showContextMenu(const QPoint& position) {
     });
 
     if (!member.isSelf) {
+        if (member.sharing) {
+            auto* watch = menu.addAction(QStringLiteral("Assistir transmissão"));
+            connect(watch, &QAction::triggered, this, [this, userId] { emit watchRequested(userId); });
+        }
         auto* keyframe = menu.addAction(QStringLiteral("Pedir keyframe"));
         connect(keyframe, &QAction::triggered, this, [this, userId] { emit keyframeRequested(userId); });
     }

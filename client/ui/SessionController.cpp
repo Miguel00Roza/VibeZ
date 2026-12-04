@@ -34,6 +34,7 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
     config.enableAudio = true;
     config.audio.captureDeviceId = captureDeviceId_.toStdWString();
     config.audio.playbackDeviceId = playbackDeviceId_.toStdWString();
+    config.audio.processing = audioProcessing_;
 
     auto session = std::make_unique<vibez::client::ClientSession>();
     std::string startError;
@@ -44,6 +45,7 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
 
     session->SetMicrophoneGain(microphoneGain_);
     session->SetMasterVolume(masterVolume_);
+    session->SetAudioProcessing(audioProcessing_);
     session->SetVideoBitrate(videoBitrateBps_);
     session->SetDeafened(deafened_);
     session->SetVideoFrameCallback([this](const vibez::client::VideoFrame& frame) {
@@ -212,6 +214,11 @@ void SessionController::setMicrophoneGain(const float gain) {
 void SessionController::setMasterVolume(const float volume) {
     masterVolume_ = volume;
     if (session_) session_->SetMasterVolume(volume);
+}
+
+void SessionController::setAudioProcessing(const vibez::audio::AudioProcessingSettings& settings) {
+    audioProcessing_ = settings;
+    if (session_) session_->SetAudioProcessing(settings);
 }
 
 void SessionController::setLocalMuted(const bool muted) {

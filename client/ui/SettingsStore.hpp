@@ -18,6 +18,12 @@ struct AudioSettings {
     float microphoneGain{1.0F}; // 0..2, unity is 1.0
     int masterVolume{100};      // percent
     bool shareSystemAudio{true};
+    // Microphone treatment before Opus. Mirrors MicProcessor's switches.
+    bool echoCancellation{true};
+    bool noiseSuppression{true};
+    bool automaticGain{true};
+    bool voiceActivity{true};
+    int noiseSuppressionLevel{-25}; // dB, -60..-6
 };
 
 struct IdentitySettings {
@@ -31,6 +37,10 @@ struct VideoSettings {
     int jpegQuality{55};
     int maxWidth{960};
     int bitrateMbps{8};
+    // Windows Graphics Capture reads frames on the GPU. Turning it off forces
+    // the GDI path (monitor sharing only), which is slower but works around
+    // drivers that misbehave with WGC.
+    bool captureGpu{true};
 };
 
 struct PushToTalkSettings {

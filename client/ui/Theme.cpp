@@ -100,6 +100,18 @@ QString styleSheet() {
         QWidget#stage { background: #1e1f22; }
         QWidget#headerBar { background: #313338; border-bottom: 1px solid #26282d; }
         QWidget#stageBar { background: #232428; border-top: 1px solid #26282d; }
+        QWidget#shareBanner {
+            background: #2b2d31; border-bottom: 1px solid #26282d;
+        }
+        QWidget#streamViewer { background: #1e1f22; }
+        QWidget#viewerBar { background: #232428; border-bottom: 1px solid #1a1b1e; }
+        QWidget#viewerFooter { background: #232428; border-top: 1px solid #1a1b1e; }
+        QLabel#viewerTitle { font-size: 14px; font-weight: 600; }
+        QLabel#liveBadge {
+            background: #da373c; color: #ffffff; font-size: 10px; font-weight: 700;
+            letter-spacing: 1px; border-radius: 3px; padding: 2px 6px;
+        }
+        QComboBox#sharerCombo { padding: 4px 8px; }
         QLabel#reconnectBanner {
             background: #3d3115; color: #f0b232;
             border-bottom: 1px solid #26282d;

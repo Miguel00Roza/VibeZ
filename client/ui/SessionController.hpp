@@ -32,6 +32,7 @@ public:
     bool applyAudioDevices(const QString& captureId, const QString& playbackId, QString& error);
     void setMicrophoneGain(float gain);
     void setMasterVolume(float volume);
+    void setAudioProcessing(const vibez::audio::AudioProcessingSettings& settings);
 
     bool createChannel(const QString& name);
     bool joinChannel(quint32 channelId);
@@ -124,6 +125,7 @@ private:
     QString playbackDeviceId_;
     float microphoneGain_{1.0F};
     float masterVolume_{1.0F};
+    vibez::audio::AudioProcessingSettings audioProcessing_;
     bool deafened_{};
     bool running_{};
 };

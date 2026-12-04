@@ -41,6 +41,9 @@ signals:
     void screenVolumeChanged(quint32 id, int percent);
     void mutedForMeToggled(quint32 id, bool muted);
     void keyframeRequested(quint32 id);
+    // The user asked to watch a participant's screen. Emitted on double-click
+    // and from the participant menu; MainWindow owns the actual viewer.
+    void watchRequested(quint32 id);
 
 private:
     class Row;

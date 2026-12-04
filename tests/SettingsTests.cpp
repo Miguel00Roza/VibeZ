@@ -27,6 +27,11 @@ void TestDefaultsWhenTheFileIsMissing() {
     CHECK(settings.audio.microphoneGain == 1.0F);
     CHECK(settings.audio.masterVolume == 100);
     CHECK(settings.audio.shareSystemAudio);
+    CHECK(settings.audio.echoCancellation);
+    CHECK(settings.audio.noiseSuppression);
+    CHECK(settings.audio.automaticGain);
+    CHECK(settings.audio.voiceActivity);
+    CHECK(settings.audio.noiseSuppressionLevel == -25);
     CHECK(settings.identity.nickname == QStringLiteral("Convidado"));
     CHECK(settings.identity.host == QStringLiteral("127.0.0.1"));
     CHECK(settings.identity.port == 28765);
@@ -34,6 +39,7 @@ void TestDefaultsWhenTheFileIsMissing() {
     CHECK(settings.video.jpegQuality == 55);
     CHECK(settings.video.maxWidth == 960);
     CHECK(settings.video.bitrateMbps == 8);
+    CHECK(settings.video.captureGpu);
     CHECK(!settings.pushToTalk.enabled);
     CHECK(settings.pushToTalk.shortcut == QStringLiteral("Ctrl+Space"));
     CHECK(settings.stage.mode == QStringLiteral("fit"));
@@ -56,6 +62,11 @@ void TestRoundTrip() {
     written.audio.microphoneGain = 1.35F;
     written.audio.masterVolume = 72;
     written.audio.shareSystemAudio = false;
+    written.audio.echoCancellation = false;
+    written.audio.noiseSuppression = false;
+    written.audio.automaticGain = false;
+    written.audio.voiceActivity = false;
+    written.audio.noiseSuppressionLevel = -42;
     written.identity.nickname = QStringLiteral("Miguel");
     written.identity.host = QStringLiteral("192.168.0.10");
     written.identity.port = 29000;
@@ -63,6 +74,7 @@ void TestRoundTrip() {
     written.video.jpegQuality = 75;
     written.video.maxWidth = 1280;
     written.video.bitrateMbps = 12;
+    written.video.captureGpu = false;
     written.pushToTalk.enabled = true;
     written.pushToTalk.shortcut = QStringLiteral("Ctrl+Alt+V");
     written.stage.mode = QStringLiteral("fill");
@@ -93,6 +105,11 @@ void TestRoundTrip() {
               std::to_string(loaded.audio.microphoneGain));
     CHECK(loaded.audio.masterVolume == 72);
     CHECK(!loaded.audio.shareSystemAudio);
+    CHECK(!loaded.audio.echoCancellation);
+    CHECK(!loaded.audio.noiseSuppression);
+    CHECK(!loaded.audio.automaticGain);
+    CHECK(!loaded.audio.voiceActivity);
+    CHECK(loaded.audio.noiseSuppressionLevel == -42);
     CHECK(loaded.identity.nickname == QStringLiteral("Miguel"));
     CHECK(loaded.identity.host == QStringLiteral("192.168.0.10"));
     CHECK(loaded.identity.port == 29000);
@@ -100,6 +117,7 @@ void TestRoundTrip() {
     CHECK(loaded.video.jpegQuality == 75);
     CHECK(loaded.video.maxWidth == 1280);
     CHECK(loaded.video.bitrateMbps == 12);
+    CHECK(!loaded.video.captureGpu);
     CHECK(loaded.pushToTalk.enabled);
     CHECK(loaded.pushToTalk.shortcut == QStringLiteral("Ctrl+Alt+V"));
     CHECK(loaded.stage.mode == QStringLiteral("fill"));
@@ -133,6 +151,7 @@ void TestInvalidValuesFallBackToDefaults() {
     file.write("[audio]\n"
                "microphoneGain=9.5\n"
                "masterVolume=500\n"
+               "noiseSuppressionLevel=-99\n"
                "[identity]\n"
                "nickname=abcdefghijklmnopqrstuvwxyz0123456789\n"
                "port=70000\n"
@@ -146,6 +165,7 @@ void TestInvalidValuesFallBackToDefaults() {
     const AppSettings loaded = AppSettings::LoadFrom(path);
     CHECK(loaded.audio.microphoneGain == 2.0F); // clamped, not rejected
     CHECK(loaded.audio.masterVolume == 100);
+    CHECK(loaded.audio.noiseSuppressionLevel == -25); // out of range: fallback
     // A nickname longer than the protocol limit is ignored, not truncated.
     CHECK(loaded.identity.nickname == QStringLiteral("Convidado"));
     CHECK(loaded.identity.port == 28765);

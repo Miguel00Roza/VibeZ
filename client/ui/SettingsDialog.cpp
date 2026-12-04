@@ -19,6 +19,7 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QSpinBox>
@@ -214,9 +215,19 @@ SettingsDialog::~SettingsDialog() { stopTests(); }
 AppSettings SettingsDialog::settings() const { return settings_; }
 
 void SettingsDialog::buildAudioTab(QWidget* tab) {
-    auto* layout = new QVBoxLayout(tab);
+    // The audio page grew past a single screen once the voice treatment options
+    // were added, so keep it scrollable instead of clipping the last controls.
+    auto* scroll = new QScrollArea(tab);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto* content = new QWidget;
+    auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(28, 24, 28, 24);
     layout->setSpacing(12);
+    auto* outerLayout = new QVBoxLayout(tab);
+    outerLayout->setContentsMargins(0, 0, 0, 0);
+    outerLayout->addWidget(scroll);
+    scroll->setWidget(content);
     auto* title = new QLabel(QStringLiteral("Áudio"));
     title->setObjectName(QStringLiteral("settingsTitle"));
     auto* subtitle = new QLabel(QStringLiteral("Microfone, saída e volumes usados nas chamadas."));
@@ -292,6 +303,48 @@ void SettingsDialog::buildAudioTab(QWidget* tab) {
     shareSystemAudio_->setChecked(settings_.audio.shareSystemAudio);
     levelsForm->addRow(QString(), shareSystemAudio_);
     layout->addWidget(levels);
+
+    auto* treatment = new QGroupBox(QStringLiteral("Tratamento de voz"), tab);
+    auto* treatmentLayout = new QVBoxLayout(treatment);
+    treatmentLayout->setSpacing(6);
+    echoCancellation_ = new QCheckBox(QStringLiteral("Cancelamento de eco"));
+    echoCancellation_->setObjectName(QStringLiteral("echoCancellation"));
+    echoCancellation_->setChecked(settings_.audio.echoCancellation);
+    echoCancellation_->setToolTip(QStringLiteral("Remove o eco da voz dos outros participantes captado pelo microfone."));
+    noiseSuppression_ = new QCheckBox(QStringLiteral("Supressão de ruído"));
+    noiseSuppression_->setObjectName(QStringLiteral("noiseSuppression"));
+    noiseSuppression_->setChecked(settings_.audio.noiseSuppression);
+    noiseSuppression_->setToolTip(QStringLiteral("Reduz teclado, ventilador e ruído de fundo."));
+    automaticGain_ = new QCheckBox(QStringLiteral("Controle automático de ganho"));
+    automaticGain_->setObjectName(QStringLiteral("automaticGain"));
+    automaticGain_->setChecked(settings_.audio.automaticGain);
+    automaticGain_->setToolTip(QStringLiteral("Mantém o volume da sua voz constante."));
+    voiceActivity_ = new QCheckBox(QStringLiteral("Portão de ruído (detecção de voz)"));
+    voiceActivity_->setObjectName(QStringLiteral("voiceActivity"));
+    voiceActivity_->setChecked(settings_.audio.voiceActivity);
+    voiceActivity_->setToolTip(QStringLiteral("Silencia o microfone nos intervalos entre as falas."));
+
+    noiseLevelSlider_ = new QSlider(Qt::Horizontal);
+    noiseLevelSlider_->setObjectName(QStringLiteral("noiseLevelSlider"));
+    noiseLevelSlider_->setRange(-60, -6);
+    noiseLevelSlider_->setValue(settings_.audio.noiseSuppressionLevel);
+    noiseLevelLabel_ = new QLabel;
+    noiseLevelLabel_->setMinimumWidth(56);
+    auto* noiseRow = new QHBoxLayout;
+    noiseRow->addWidget(new QLabel(QStringLiteral("Intensidade")));
+    noiseRow->addWidget(noiseLevelSlider_, 1);
+    noiseRow->addWidget(noiseLevelLabel_);
+    treatmentLayout->addWidget(echoCancellation_);
+    treatmentLayout->addWidget(noiseSuppression_);
+    treatmentLayout->addLayout(noiseRow);
+    treatmentLayout->addWidget(automaticGain_);
+    treatmentLayout->addWidget(voiceActivity_);
+    layout->addWidget(treatment);
+
+    connect(noiseSuppression_, &QCheckBox::toggled, noiseLevelSlider_, &QWidget::setEnabled);
+    noiseLevelSlider_->setEnabled(settings_.audio.noiseSuppression);
+    connect(noiseLevelSlider_, &QSlider::valueChanged, this, &SettingsDialog::updateNoiseLabel);
+    updateNoiseLabel(noiseLevelSlider_->value());
 
     testStatus_ = new QLabel;
     testStatus_->setObjectName(QStringLiteral("testStatus"));
@@ -400,6 +453,16 @@ void SettingsDialog::buildVideoTab(QWidget* tab) {
     form->addRow(QStringLiteral("Largura máxima"), widthSpin_);
     form->addRow(QStringLiteral("Bitrate"), bitrateCombo_);
     layout->addLayout(form);
+
+    captureGpu_ = new QCheckBox(QStringLiteral("Aceleração de hardware na captura (Windows Graphics Capture)"));
+    captureGpu_->setObjectName(QStringLiteral("captureGpuCheck"));
+    captureGpu_->setChecked(settings_.video.captureGpu);
+    captureGpu_->setToolTip(QStringLiteral(
+        "Lê os quadros direto da GPU. Desative para usar a captura GDI, mais lenta, "
+        "em computadores com problemas de driver. Compartilhar uma janela específica "
+        "sempre usa Windows Graphics Capture."));
+    layout->addWidget(captureGpu_);
+
 
     auto* note = new QLabel(QStringLiteral("Mais qualidade e FPS aumentam o uso de rede. O padrão (10 fps, 55%, 960 px, "
                                            "8 Mbps) funciona bem em LAN."));
@@ -550,6 +613,10 @@ void SettingsDialog::updateGainLabel(const int value) { gainLabel_->setText(QStr
 
 void SettingsDialog::updateMasterLabel(const int value) { masterLabel_->setText(QStringLiteral("%1%").arg(value)); }
 
+void SettingsDialog::updateNoiseLabel(const int value) {
+    noiseLevelLabel_->setText(QStringLiteral("%1 dB").arg(value));
+}
+
 void SettingsDialog::toggleMicrophoneTest(const bool active) {
     if (!active) {
         micTesting_ = false;
@@ -638,11 +705,17 @@ void SettingsDialog::saveWidgets() {
     settings_.audio.microphoneGain = static_cast<float>(gainSlider_->value()) / 100.0F;
     settings_.audio.masterVolume = masterSlider_->value();
     settings_.audio.shareSystemAudio = shareSystemAudio_->isChecked();
+    settings_.audio.echoCancellation = echoCancellation_->isChecked();
+    settings_.audio.noiseSuppression = noiseSuppression_->isChecked();
+    settings_.audio.automaticGain = automaticGain_->isChecked();
+    settings_.audio.voiceActivity = voiceActivity_->isChecked();
+    settings_.audio.noiseSuppressionLevel = noiseLevelSlider_->value();
 
     settings_.video.fps = fpsSpin_->value();
     settings_.video.jpegQuality = qualitySpin_->value();
     settings_.video.maxWidth = widthSpin_->value();
     settings_.video.bitrateMbps = bitrateCombo_->currentData().toInt();
+    settings_.video.captureGpu = captureGpu_->isChecked();
 
     settings_.pushToTalk.enabled = pushToTalkCheck_->isChecked();
     const QKeySequence sequence = pushToTalkKey_->keySequence();

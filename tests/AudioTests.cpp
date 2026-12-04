@@ -2,6 +2,7 @@
 #include "client/audio/AudioMixer.hpp"
 #include "client/audio/BoundedQueue.hpp"
 #include "client/audio/JitterBuffer.hpp"
+#include "client/audio/MicProcessor.hpp"
 #include "client/audio/OpusCodec.hpp"
 #include "tests/TestSupport.hpp"
 
@@ -134,6 +135,54 @@ int main() {
 
     separate.RemoveUser(2);
     CHECK(separate.PeakLevel(2, true) == 0.0F);
+
+    // Microphone treatment: the chain must pass a loud tone and must not crash
+    // with every switch enabled. The VAD gate then fades out silence so idle
+    // background noise stops being encoded.
+    {
+        AudioProcessingSettings processing;
+        processing.echoCancellation = false;
+        processing.noiseSuppression = false;
+        processing.automaticGain = false;
+        processing.voiceActivityDetection = false;
+        MicProcessor processor;
+        processor.Configure(kSampleRate, kFrameSamples, processing);
+
+        std::vector<std::int16_t> tone(kFrameSamples);
+        for (std::size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = static_cast<std::int16_t>(8000.0 * std::sin(static_cast<double>(i) * 0.06));
+        }
+        std::vector<std::int16_t> processed(kFrameSamples);
+        processor.Process(tone, processed);
+        CHECK(RmsLevel(processed) > 0.1F);
+
+        // With the gate on, sustained silence ends up near zero.
+        processing.voiceActivityDetection = true;
+        processor.SetSettings(processing);
+        std::vector<std::int16_t> silence(kFrameSamples, 0);
+        for (int frame = 0; frame < 24; ++frame) processor.Process(silence, processed);
+        CHECK(RmsLevel(processed) < 0.01F);
+    }
+
+    // The full chain (AEC + denoise + AGC + VAD) is exercised for a few frames
+    // so the SpeexDSP state machines are covered by the test build.
+    {
+        MicProcessor processor;
+        processor.Configure(kSampleRate, kFrameSamples, AudioProcessingSettings{});
+        std::vector<std::int16_t> reference(kFrameSamples);
+        std::vector<std::int16_t> capture(kFrameSamples);
+        std::vector<std::int16_t> processed(kFrameSamples);
+        for (int frame = 0; frame < 10; ++frame) {
+            for (std::size_t i = 0; i < reference.size(); ++i) {
+                reference[i] = static_cast<std::int16_t>(4000.0 * std::sin(static_cast<double>(i + frame * 960) * 0.05));
+                capture[i] = reference[i];
+            }
+            processor.PushPlaybackReference(reference);
+            processor.Process(capture, processed);
+            CHECK(processed.size() == capture.size());
+        }
+        processor.Reset();
+    }
 
     return vibez::test::Finish("Audio tests");
 }

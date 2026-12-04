@@ -38,6 +38,11 @@ void TestWidgetsReflectTheSavedSettings() {
     saved.audio.microphoneGain = 1.35F;
     saved.audio.masterVolume = 72;
     saved.audio.shareSystemAudio = false;
+    saved.audio.echoCancellation = false;
+    saved.audio.noiseSuppression = false;
+    saved.audio.automaticGain = false;
+    saved.audio.voiceActivity = false;
+    saved.audio.noiseSuppressionLevel = -40;
     saved.identity.nickname = QStringLiteral("Miguel");
     saved.identity.host = QStringLiteral("192.168.0.10");
     saved.identity.port = 29000;
@@ -45,6 +50,7 @@ void TestWidgetsReflectTheSavedSettings() {
     saved.video.jpegQuality = 75;
     saved.video.maxWidth = 1280;
     saved.video.bitrateMbps = 12;
+    saved.video.captureGpu = false;
     saved.pushToTalk.enabled = true;
     saved.pushToTalk.shortcut = QStringLiteral("Ctrl+Alt+V");
     saved.updates.checkOnStartup = false;
@@ -70,13 +76,19 @@ void TestWidgetsReflectTheSavedSettings() {
     auto* port = Find<QSpinBox>(dialog, "portSpin");
     auto* fps = Find<QSpinBox>(dialog, "fpsSpin");
     auto* bitrate = Find<QComboBox>(dialog, "bitrateCombo");
+    auto* captureGpu = Find<QCheckBox>(dialog, "captureGpuCheck");
     auto* shareAudio = Find<QCheckBox>(dialog, "shareSystemAudio");
+    auto* echo = Find<QCheckBox>(dialog, "echoCancellation");
+    auto* noise = Find<QCheckBox>(dialog, "noiseSuppression");
+    auto* agc = Find<QCheckBox>(dialog, "automaticGain");
+    auto* vad = Find<QCheckBox>(dialog, "voiceActivity");
+    auto* noiseLevel = Find<QSlider>(dialog, "noiseLevelSlider");
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
     auto* pushToTalkKey = Find<QKeySequenceEdit>(dialog, "pushToTalkKey");
     auto* reconnect = Find<QPushButton>(dialog, "reconnectButton");
     auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
-    if (!gain || !master || !nickname || !port || !fps || !bitrate || !shareAudio || !pushToTalk ||
-        !pushToTalkKey || !reconnect || !updateOnStartup) {
+    if (!gain || !master || !nickname || !port || !fps || !bitrate || !captureGpu || !shareAudio || !echo || !noise ||
+        !agc || !vad || !noiseLevel || !pushToTalk || !pushToTalkKey || !reconnect || !updateOnStartup) {
         return;
     }
 
@@ -86,7 +98,13 @@ void TestWidgetsReflectTheSavedSettings() {
     CHECK(port->value() == 29000);
     CHECK(fps->value() == 20);
     CHECK(bitrate->currentData().toInt() == 12);
+    CHECK(!captureGpu->isChecked());
     CHECK(!shareAudio->isChecked());
+    CHECK(!echo->isChecked());
+    CHECK(!noise->isChecked());
+    CHECK(!agc->isChecked());
+    CHECK(!vad->isChecked());
+    CHECK(noiseLevel->value() == -40);
     CHECK(pushToTalk->isChecked());
     // The shortcut editor only makes sense while push-to-talk is on.
     CHECK(pushToTalkKey->isEnabled());
@@ -114,11 +132,17 @@ void TestAcceptCopiesTheWidgetsBack() {
     auto* quality = Find<QSpinBox>(dialog, "qualitySpin");
     auto* width = Find<QSpinBox>(dialog, "widthSpin");
     auto* bitrate = Find<QComboBox>(dialog, "bitrateCombo");
+    auto* captureGpu = Find<QCheckBox>(dialog, "captureGpuCheck");
     auto* shareAudio = Find<QCheckBox>(dialog, "shareSystemAudio");
+    auto* echo = Find<QCheckBox>(dialog, "echoCancellation");
+    auto* noise = Find<QCheckBox>(dialog, "noiseSuppression");
+    auto* agc = Find<QCheckBox>(dialog, "automaticGain");
+    auto* vad = Find<QCheckBox>(dialog, "voiceActivity");
+    auto* noiseLevel = Find<QSlider>(dialog, "noiseLevelSlider");
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
     auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
     if (!gain || !master || !nickname || !host || !port || !fps || !quality || !width || !bitrate ||
-        !shareAudio || !pushToTalk || !updateOnStartup) {
+        !captureGpu || !shareAudio || !echo || !noise || !agc || !vad || !noiseLevel || !pushToTalk || !updateOnStartup) {
         return;
     }
 
@@ -131,7 +155,13 @@ void TestAcceptCopiesTheWidgetsBack() {
     quality->setValue(70);
     width->setValue(1920);
     bitrate->setCurrentIndex(bitrate->findData(20));
+    captureGpu->setChecked(false);
     shareAudio->setChecked(false);
+    echo->setChecked(false);
+    noise->setChecked(false);
+    agc->setChecked(false);
+    vad->setChecked(false);
+    noiseLevel->setValue(-35);
     pushToTalk->setChecked(true);
     updateOnStartup->setChecked(true);
 
@@ -149,7 +179,13 @@ void TestAcceptCopiesTheWidgetsBack() {
     CHECK(saved.video.jpegQuality == 70);
     CHECK(saved.video.maxWidth == 1920);
     CHECK(saved.video.bitrateMbps == 20);
+    CHECK(!saved.video.captureGpu);
     CHECK(!saved.audio.shareSystemAudio);
+    CHECK(!saved.audio.echoCancellation);
+    CHECK(!saved.audio.noiseSuppression);
+    CHECK(!saved.audio.automaticGain);
+    CHECK(!saved.audio.voiceActivity);
+    CHECK(saved.audio.noiseSuppressionLevel == -35);
     CHECK(saved.pushToTalk.enabled);
     CHECK(saved.pushToTalk.shortcut == QStringLiteral("Ctrl+Space"));
     CHECK(saved.updates.checkOnStartup);

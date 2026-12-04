@@ -1,5 +1,7 @@
 #pragma once
 
+#include "client/audio/MicProcessor.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +17,7 @@ struct AudioConfig {
     bool microphoneMuted{};
     bool systemAudioEnabled{};
     float masterVolume{1.0F};
+    AudioProcessingSettings processing;
 };
 
 struct EncodedVoiceFrame {
@@ -60,6 +63,9 @@ public:
     // Software gain applied to the microphone before Opus. 1.0 is unity.
     void SetMicrophoneGain(float gain);
     [[nodiscard]] float MicrophoneGain() const noexcept;
+    // Echo cancellation, noise suppression, AGC and the VAD gate. Can be
+    // changed live; the next captured frame uses the new switches.
+    void SetAudioProcessing(const AudioProcessingSettings& settings);
     // Master playback volume for every remote participant (0..1).
     void SetMasterVolume(float volume);
     // False when the capture device could not be opened. The rest of the engine

@@ -56,6 +56,7 @@ public:
                          std::string& error);
     void SetMicrophoneGain(float gain);
     void SetMasterVolume(float volume);
+    void SetAudioProcessing(const audio::AudioProcessingSettings& settings);
 
     [[nodiscard]] bool IsRunning() const noexcept;
     [[nodiscard]] bool AudioRunning() const noexcept;

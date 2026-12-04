@@ -291,6 +291,10 @@ bool ClientSession::SetAudioDevices(const std::wstring& captureDeviceId, const s
 }
 
 void ClientSession::SetMicrophoneGain(const float gain) { impl_->voice.SetMicrophoneGain(gain); }
+void ClientSession::SetAudioProcessing(const audio::AudioProcessingSettings& settings) {
+    impl_->config.audio.processing = settings;
+    impl_->voice.SetAudioProcessing(settings);
+}
 void ClientSession::SetMasterVolume(const float volume) {
     impl_->config.audio.masterVolume = volume;
     impl_->voice.SetMasterVolume(volume);

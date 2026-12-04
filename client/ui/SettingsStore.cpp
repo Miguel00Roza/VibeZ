@@ -50,6 +50,16 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
         ClampInt(ini.value(QStringLiteral("masterVolume"), 100).toInt(), 0, 100, 100);
     settings.audio.shareSystemAudio =
         ini.value(QStringLiteral("shareSystemAudio"), true).toBool();
+    settings.audio.echoCancellation =
+        ini.value(QStringLiteral("echoCancellation"), true).toBool();
+    settings.audio.noiseSuppression =
+        ini.value(QStringLiteral("noiseSuppression"), true).toBool();
+    settings.audio.automaticGain =
+        ini.value(QStringLiteral("automaticGain"), true).toBool();
+    settings.audio.voiceActivity =
+        ini.value(QStringLiteral("voiceActivity"), true).toBool();
+    settings.audio.noiseSuppressionLevel =
+        ClampInt(ini.value(QStringLiteral("noiseSuppressionLevel"), -25).toInt(), -60, -6, -25);
     ini.endGroup();
 
     ini.beginGroup(QStringLiteral("identity"));
@@ -66,6 +76,7 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
     settings.video.jpegQuality = ClampInt(ini.value(QStringLiteral("jpegQuality"), 55).toInt(), 10, 95, 55);
     settings.video.maxWidth = ClampInt(ini.value(QStringLiteral("maxWidth"), 960).toInt(), 320, 3840, 960);
     settings.video.bitrateMbps = ClampInt(ini.value(QStringLiteral("bitrateMbps"), 8).toInt(), 1, 50, 8);
+    settings.video.captureGpu = ini.value(QStringLiteral("captureGpu"), true).toBool();
     ini.endGroup();
 
     ini.beginGroup(QStringLiteral("pushToTalk"));
@@ -136,6 +147,11 @@ void AppSettings::SaveTo(const QString& path) const {
     ini.setValue(QStringLiteral("microphoneGain"), static_cast<double>(audio.microphoneGain));
     ini.setValue(QStringLiteral("masterVolume"), audio.masterVolume);
     ini.setValue(QStringLiteral("shareSystemAudio"), audio.shareSystemAudio);
+    ini.setValue(QStringLiteral("echoCancellation"), audio.echoCancellation);
+    ini.setValue(QStringLiteral("noiseSuppression"), audio.noiseSuppression);
+    ini.setValue(QStringLiteral("automaticGain"), audio.automaticGain);
+    ini.setValue(QStringLiteral("voiceActivity"), audio.voiceActivity);
+    ini.setValue(QStringLiteral("noiseSuppressionLevel"), audio.noiseSuppressionLevel);
     ini.endGroup();
 
     ini.beginGroup(QStringLiteral("identity"));
@@ -149,6 +165,7 @@ void AppSettings::SaveTo(const QString& path) const {
     ini.setValue(QStringLiteral("jpegQuality"), video.jpegQuality);
     ini.setValue(QStringLiteral("maxWidth"), video.maxWidth);
     ini.setValue(QStringLiteral("bitrateMbps"), video.bitrateMbps);
+    ini.setValue(QStringLiteral("captureGpu"), video.captureGpu);
     ini.endGroup();
 
     ini.beginGroup(QStringLiteral("pushToTalk"));

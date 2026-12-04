@@ -67,6 +67,7 @@ private:
     void startSpeakerTest();
     void updateGainLabel(int value);
     void updateMasterLabel(int value);
+    void updateNoiseLabel(int value);
 
     AppSettings settings_;
     bool connected_{};
@@ -86,6 +87,12 @@ private:
     QSlider* masterSlider_{};
     QLabel* masterLabel_{};
     QCheckBox* shareSystemAudio_{};
+    QCheckBox* echoCancellation_{};
+    QCheckBox* noiseSuppression_{};
+    QSlider* noiseLevelSlider_{};
+    QLabel* noiseLevelLabel_{};
+    QCheckBox* automaticGain_{};
+    QCheckBox* voiceActivity_{};
 
     QLineEdit* nicknameEdit_{};
     QLineEdit* hostEdit_{};
@@ -96,6 +103,7 @@ private:
     QSpinBox* qualitySpin_{};
     QSpinBox* widthSpin_{};
     QComboBox* bitrateCombo_{};
+    QCheckBox* captureGpu_{};
     QCheckBox* pushToTalkCheck_{};
     QKeySequenceEdit* pushToTalkKey_{};
 
