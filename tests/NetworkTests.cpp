@@ -191,6 +191,55 @@ int main() {
                 }
             }
 
+            // Phase 4b: v5 negotiation, UDP echo and the server RTT probe. The
+            // client proves UDP with the relayed keepalive and pings the server
+            // every couple of seconds.
+            {
+                const auto statsDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+                bool udpVerified = false;
+                double serverRtt = -1.0;
+                while (std::chrono::steady_clock::now() < statsDeadline) {
+                    const auto snapshot = alice.Snapshot();
+                    udpVerified = snapshot.udpVerified;
+                    serverRtt = snapshot.serverRttMs;
+                    if (udpVerified && serverRtt >= 0.0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                const auto snapshot = alice.Snapshot();
+                CHECK(snapshot.protocolVersion == vibez::protocol::kProtocolVersion);
+                CHECK_MSG(udpVerified, "The UDP keepalive echo never verified the UDP path");
+                CHECK_MSG(serverRtt >= 0.0, "The server ping never returned a round-trip time");
+            }
+
+            // Phase 4c: the TCP media tunnel. Alice forces TCP, sends an audio
+            // packet, and Bob still receives it because the server relays the
+            // tunnel to capable peers and re-encodes for v4 peers.
+            alice.SetForceTcpMedia(true);
+            {
+                const std::vector<std::uint8_t> tunneled{42, 43, 44, 45};
+                CHECK(alice.SendAudio(4242, 9000, tunneled));
+                const auto tunnelDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+                bool tunnelArrived = false;
+                while (std::chrono::steady_clock::now() < tunnelDeadline) {
+                    {
+                        std::lock_guard lock(packetMutex);
+                        tunnelArrived = receivedAudio.has_value() && receivedAudio->sequence == 4242;
+                    }
+                    if (tunnelArrived) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                CHECK_MSG(tunnelArrived, "A TCP-tunneled audio packet did not reach Bob");
+                {
+                    std::lock_guard lock(packetMutex);
+                    if (receivedAudio && receivedAudio->sequence == 4242) {
+                        CHECK(receivedAudio->sessionId == aliceId);
+                        CHECK(receivedAudio->payload == tunneled);
+                    }
+                }
+                CHECK(alice.Snapshot().tcpMedia);
+            }
+            alice.SetForceTcpMedia(false);
+
             // Phase 5: invalid control payloads produce Error events.
             CHECK(bob.SendControl(ControlType::SetSharing, {}));
             const auto invalidSharing = WaitFor(bob, [](const NetworkEvent& event) {

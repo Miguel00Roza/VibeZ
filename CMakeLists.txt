@@ -343,6 +343,12 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_protocol_tests)
     add_test(NAME vibez_protocol_tests COMMAND vibez_protocol_tests)
 
+    # Loss/jitter/bitrate estimators and the AIMD video bitrate controller.
+    add_executable(vibez_quality_stats_tests tests/QualityStatsTests.cpp common/net/QualityStats.hpp)
+    target_include_directories(vibez_quality_stats_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_quality_stats_tests)
+    add_test(NAME vibez_quality_stats_tests COMMAND vibez_quality_stats_tests)
+
     if(VIBEZ_BUILD_SERVER)
         add_executable(vibez_server_config_tests tests/ServerConfigTests.cpp)
         target_link_libraries(vibez_server_config_tests PRIVATE vibez_server_config)

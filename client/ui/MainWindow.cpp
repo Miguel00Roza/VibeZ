@@ -192,6 +192,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     controller_->setMasterVolume(static_cast<float>(settings_.audio.masterVolume) / 100.0F);
     controller_->setAudioProcessing(ToAudioProcessing(settings_.audio));
     controller_->setVideoBitrate(static_cast<double>(settings_.video.bitrateMbps) * 1000000.0);
+    controller_->setForceTcpMedia(settings_.network.forceTcpMedia);
 
     buildUi();
 
@@ -534,9 +535,11 @@ QWidget* MainWindow::buildSidebar() {
     connect(serverMenuButton_, &QPushButton::clicked, this, [this] {
         QMenu menu(this);
         auto* settings = menu.addAction(QStringLiteral("Configurações do usuário"));
+        auto* network = menu.addAction(QStringLiteral("Estatísticas de rede"));
         auto* disconnect = menu.addAction(QStringLiteral("Desconectar"));
         const QAction* chosen = menu.exec(serverMenuButton_->mapToGlobal(QPoint(0, serverMenuButton_->height())));
         if (chosen == settings) openSettings();
+        else if (chosen == network) showNetworkStats();
         else if (chosen == disconnect) disconnectFromServer();
     });
     serverLayout->addWidget(serverName_, 1);
@@ -2047,6 +2050,119 @@ void MainWindow::openSettings() {
     }
 }
 
+void MainWindow::showNetworkStats() {
+    if (!controller_) return;
+
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("Estatísticas de rede"));
+    dialog->setMinimumWidth(460);
+
+    auto* layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(18, 16, 18, 12);
+    layout->setSpacing(10);
+
+    auto* tcpBox = new QCheckBox(QStringLiteral("Forçar mídia por TCP (use quando um firewall bloqueia UDP)"));
+    tcpBox->setChecked(controller_->forceTcpMedia());
+    layout->addWidget(tcpBox);
+    connect(tcpBox, &QCheckBox::toggled, this, [this](const bool on) {
+        controller_->setForceTcpMedia(on);
+        settings_.network.forceTcpMedia = on;
+        settings_.Save();
+    });
+
+    auto* text = new QLabel;
+    text->setTextFormat(Qt::RichText);
+    text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    text->setWordWrap(true);
+    text->setMinimumHeight(220);
+    text->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    layout->addWidget(text, 1);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+
+    auto refresh = [this, text] {
+        const auto summary = controller_->networkSummary();
+        const auto color = [](const double value, const double warn, const double bad) {
+            return value >= bad ? vibez::ui::theme::kRed
+                                : (value >= warn ? vibez::ui::theme::kYellow : vibez::ui::theme::kGreen);
+        };
+        const auto formatRate = [](const double bitsPerSecond) {
+            if (bitsPerSecond >= 1.0e6) return QString::number(bitsPerSecond / 1.0e6, 'f', 2) + QStringLiteral(" Mbps");
+            return QString::number(bitsPerSecond / 1.0e3, 'f', 0) + QStringLiteral(" kbps");
+        };
+        const auto formatBytes = [](const quint64 bytes) {
+            if (bytes >= 1024ULL * 1024ULL) return QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0), 'f', 1) + QStringLiteral(" MB");
+            if (bytes >= 1024ULL) return QString::number(static_cast<double>(bytes) / 1024.0, 'f', 1) + QStringLiteral(" KB");
+            return QString::number(bytes) + QStringLiteral(" B");
+        };
+
+        QString html;
+        html += QStringLiteral("<div style='line-height:150%'>");
+        html += QStringLiteral("<b>Transporte:</b> %1 &nbsp;·&nbsp; <b>Protocolo:</b> v%2<br>")
+                    .arg(summary.tcpMedia ? QStringLiteral("TCP (fallback)")
+                                          : (summary.udpVerified ? QStringLiteral("UDP") : QStringLiteral("UDP (não verificado)")))
+                    .arg(summary.protocolVersion);
+        const QString rtt = summary.serverRttMs >= 0.0
+                                ? QStringLiteral("%1 ms").arg(std::lround(summary.serverRttMs))
+                                : QStringLiteral("—");
+        html += QStringLiteral("<b>Ping servidor:</b> <span style='color:%1'>%2</span><br>")
+                    .arg(color(summary.serverRttMs < 0.0 ? 0.0 : summary.serverRttMs, 80.0, 180.0), rtt);
+        html += QStringLiteral("<b>Perda de saída:</b> <span style='color:%1'>%2%</span><br>")
+                    .arg(color(summary.outboundLoss * 100.0, 1.0, 5.0),
+                         QString::number(summary.outboundLoss * 100.0, 'f', 1));
+        html += QStringLiteral("<b>Enviado:</b> %1 &nbsp;·&nbsp; <b>Recebido:</b> %2<br>")
+                    .arg(formatBytes(summary.bytesSent), formatBytes(summary.bytesReceived));
+        html += QStringLiteral("<b>NACKs enviados:</b> %1 &nbsp;·&nbsp; <b>Reenvios:</b> %2<br>")
+                    .arg(summary.nacksSent)
+                    .arg(summary.retransmits);
+
+        html += QStringLiteral("<hr><b>Participantes</b><br>");
+        if (summary.peers.empty()) {
+            html += QStringLiteral("<span style='color:%1'>Nenhum dado de qualidade ainda.</span>")
+                        .arg(vibez::ui::theme::kMutedDim);
+        } else {
+            for (const auto& peer : summary.peers) {
+                const QString name = [this, &peer] {
+                    const auto& users = controller_->users();
+                    const auto found = std::find_if(users.begin(), users.end(),
+                                                    [&peer](const auto& user) { return user.id == peer.userId; });
+                    return found == users.end() ? QStringLiteral("#%1").arg(peer.userId)
+                                                : QString::fromStdString(found->name);
+                }();
+                QString details;
+                if (peer.rttMs >= 0.0) details += QStringLiteral("ping %1 ms").arg(std::lround(peer.rttMs));
+                if (peer.lossFraction > 0.0005) {
+                    if (!details.isEmpty()) details += QStringLiteral(" · ");
+                    details += QStringLiteral("perda %1%").arg(QString::number(peer.lossFraction * 100.0, 'f', 1));
+                }
+                if (peer.jitterMs > 0.5) {
+                    if (!details.isEmpty()) details += QStringLiteral(" · ");
+                    details += QStringLiteral("jitter %1 ms").arg(std::lround(peer.jitterMs));
+                }
+                if (peer.bitrateBps > 1.0) {
+                    if (!details.isEmpty()) details += QStringLiteral(" · ");
+                    details += formatRate(peer.bitrateBps);
+                }
+                if (details.isEmpty()) details = QStringLiteral("sem dados");
+                html += QStringLiteral("%1 — <span style='color:%2'>%3</span><br>")
+                            .arg(name.toHtmlEscaped(),
+                                 color(peer.lossFraction * 100.0, 1.0, 5.0), details);
+            }
+        }
+        html += QStringLiteral("</div>");
+        text->setText(html);
+    };
+
+    auto* timer = new QTimer(dialog);
+    connect(timer, &QTimer::timeout, dialog, refresh);
+    timer->start(1000);
+    refresh();
+    dialog->open();
+}
+
 void MainWindow::applySettings(const vibez::ui::AppSettings& previous) {
     Q_UNUSED(previous);
 
@@ -2079,6 +2195,7 @@ void MainWindow::applySettings(const vibez::ui::AppSettings& previous) {
     shareBitrateMbps_ = settings_.video.bitrateMbps;
     shareSystemAudio_ = settings_.audio.shareSystemAudio;
     controller_->setVideoBitrate(static_cast<double>(settings_.video.bitrateMbps) * 1000000.0);
+    controller_->setForceTcpMedia(settings_.network.forceTcpMedia);
     if (shareTimer_->isActive()) shareTimer_->setInterval(std::max(1, 1000 / std::max(1, shareFps_)));
 
     applyPushToTalkSettings();
@@ -2345,6 +2462,33 @@ void MainWindow::refreshMemberList() {
         view.screenVolume = userScreenVolumes_.value(user.id, 100);
         view.level = controller_->userLevel(user.id);
         members.push_back(view);
+    }
+
+    // Attach the network quality reported for each participant. Stats only
+    // arrive from peers that advertise v5, so a missing entry simply renders
+    // no dot instead of a misleading "poor" value.
+    const auto summary = controller_->networkSummary();
+    for (auto& view : members) {
+        if (view.isSelf) continue;
+        const auto peer = std::find_if(summary.peers.begin(), summary.peers.end(),
+                                       [&view](const auto& entry) { return entry.userId == view.id; });
+        if (peer == summary.peers.end()) continue;
+        const double rtt = peer->rttMs;
+        const double loss = peer->lossFraction * 100.0;
+        const double jitter = peer->jitterMs;
+        if (rtt < 0.0 && loss <= 0.0 && jitter <= 0.0) continue;
+        if (loss >= 5.0 || rtt >= 250.0) {
+            view.quality = 3;
+        } else if (loss >= 1.0 || rtt >= 100.0 || jitter >= 40.0) {
+            view.quality = 2;
+        } else {
+            view.quality = 1;
+        }
+        QStringList parts;
+        if (rtt >= 0.0) parts << QStringLiteral("ping %1 ms").arg(std::lround(rtt));
+        if (loss > 0.05) parts << QStringLiteral("perda %1%").arg(QString::number(loss, 'f', 1));
+        if (jitter > 0.5) parts << QStringLiteral("jitter %1 ms").arg(std::lround(jitter));
+        view.qualityText = parts.join(QStringLiteral(" · "));
     }
 
     memberList_->setMembers(members);

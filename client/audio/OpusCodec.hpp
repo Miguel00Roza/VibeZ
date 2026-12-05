@@ -22,6 +22,10 @@ public:
     VoiceEncoder& operator=(const VoiceEncoder&) = delete;
 
     [[nodiscard]] std::vector<std::uint8_t> Encode(std::span<const std::int16_t> pcm) const;
+    // Live bitrate change for the adaptive audio controller. Safe to call from
+    // the encoder thread between Encode() calls; returns false if the encoder
+    // is gone or rejects the value.
+    bool SetBitrate(int bitrate) noexcept;
 
 private:
     ::OpusEncoder* encoder_{};

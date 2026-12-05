@@ -43,6 +43,11 @@ public:
     [[nodiscard]] bool systemAudioEnabled() const;
     bool sendScreenFrame(const QByteArray& jpeg, bool keyframe = false);
     void setVideoBitrate(double bitrateBps);
+    // Forces media over the control connection instead of UDP. Useful when a
+    // firewall blocks UDP but TCP works.
+    void setForceTcpMedia(bool force);
+    [[nodiscard]] bool forceTcpMedia() const;
+    [[nodiscard]] vibez::client::NetworkSummary networkSummary() const;
     bool requestKeyframe(quint32 targetId);
     bool sendChat(const QString& text);
     bool sendTyping();
@@ -94,6 +99,8 @@ signals:
     // the UI keeps it visible for a few seconds and then forgets it.
     void typingReceived(quint32 senderId, const QString& senderName);
     void audioStateChanged();
+    // Emitted when the transport switches between UDP and the TCP fallback.
+    void transportChanged();
 
 private slots:
     void pollEvents();
@@ -121,6 +128,7 @@ private:
     std::vector<vibez::client::ChannelInfo> channels_;
     std::vector<vibez::client::UserInfo> users_;
     double videoBitrateBps_{vibez::client::kVideoTargetBitrateBps};
+    bool forceTcpMedia_{};
     QString captureDeviceId_;
     QString playbackDeviceId_;
     float microphoneGain_{1.0F};

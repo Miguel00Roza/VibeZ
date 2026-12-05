@@ -31,6 +31,7 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
     config.network.nickname = nickname.toStdString();
     config.network.token.clear();
     config.network.autoReconnect = true;
+    config.network.forceTcpMedia = forceTcpMedia_;
     config.enableAudio = true;
     config.audio.captureDeviceId = captureDeviceId_.toStdWString();
     config.audio.playbackDeviceId = playbackDeviceId_.toStdWString();
@@ -147,6 +148,19 @@ void SessionController::setVideoBitrate(const double bitrateBps) {
     if (session_) session_->SetVideoBitrate(bitrateBps);
 }
 
+void SessionController::setForceTcpMedia(const bool force) {
+    forceTcpMedia_ = force;
+    if (session_) session_->SetForceTcpMedia(force);
+}
+
+bool SessionController::forceTcpMedia() const {
+    return session_ ? session_->ForceTcpMedia() : forceTcpMedia_;
+}
+
+vibez::client::NetworkSummary SessionController::networkSummary() const {
+    return session_ ? session_->NetworkSnapshot() : vibez::client::NetworkSummary{};
+}
+
 bool SessionController::requestKeyframe(const quint32 targetId) {
     return session_ && session_->RequestKeyframe(targetId);
 }
@@ -257,6 +271,7 @@ void SessionController::pollEvents() {
     bool sessionDataChanged = false;
     bool channelDataChanged = false;
     bool userDataChanged = false;
+    bool transportDataChanged = false;
 
     while (const auto event = session_->TryPopEvent()) {
         using vibez::client::NetworkEvent;
@@ -298,6 +313,9 @@ void SessionController::pollEvents() {
         case NetworkEvent::Type::Typing:
             emit typingReceived(event->sessionId, QString::fromStdString(event->senderName));
             break;
+        case NetworkEvent::Type::TransportChanged:
+            transportDataChanged = true;
+            break;
         }
     }
 
@@ -305,6 +323,7 @@ void SessionController::pollEvents() {
     if (sessionDataChanged) emit sessionChanged();
     if (channelDataChanged) emit channelsChanged();
     if (userDataChanged) emit usersChanged();
+    if (transportDataChanged) emit transportChanged();
 }
 
 void SessionController::checkAudioHealth() {

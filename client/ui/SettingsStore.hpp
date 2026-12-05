@@ -45,6 +45,12 @@ struct VideoSettings {
     bool captureGpu{true};
 };
 
+struct NetworkSettings {
+    // Keeps media on the TCP control connection instead of UDP. Set this when
+    // a firewall blocks UDP; the client normally falls back automatically.
+    bool forceTcpMedia{false};
+};
+
 struct PushToTalkSettings {
     bool enabled{false};
     QString shortcut{QStringLiteral("Ctrl+Space")};
@@ -82,6 +88,7 @@ struct AppSettings {
     AudioSettings audio;
     IdentitySettings identity;
     VideoSettings video;
+    NetworkSettings network;
     PushToTalkSettings pushToTalk;
     StageSettings stage;
     TraySettings tray;

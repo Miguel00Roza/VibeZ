@@ -6,8 +6,12 @@
 int main() {
     using namespace vibez::protocol;
 
-    CHECK(kProtocolVersion == 4);
+    CHECK(kProtocolVersion == 5);
+    CHECK(kMinProtocolVersion == 4);
+    CHECK(kMediaProtocolVersion == 4);
     CHECK(kMediaFlagSystemAudio == 0x02);
+    CHECK((kClientCapabilities & kCapabilityStats) != 0);
+    CHECK((kServerCapabilities & kCapabilityNack) != 0);
 
     Writer payload;
     CHECK(payload.String("Miguel", 32));
@@ -22,7 +26,24 @@ int main() {
     fragmented.insert(fragmented.end(), encoded.begin() + 3, encoded.end());
     const auto decoded = TryReadControl(fragmented);
     CHECK(decoded && decoded->type == ControlType::Hello && decoded->requestId == 42 && decoded->payload == original.payload);
+    CHECK(decoded && decoded->version == kProtocolVersion);
     CHECK(fragmented.empty());
+
+    // A v4 control packet is still accepted during the transition and keeps its
+    // version so the server can reply in a format an old client understands.
+    ControlMessage legacy{ControlType::Ping, 7, {}, kMinProtocolVersion};
+    const auto legacyEncoded = EncodeControl(legacy);
+    CHECK(!legacyEncoded.empty());
+    std::vector<std::uint8_t> legacyStream(legacyEncoded.begin(), legacyEncoded.end());
+    const auto legacyDecoded = TryReadControl(legacyStream);
+    CHECK(legacyDecoded && legacyDecoded->type == ControlType::Ping && legacyDecoded->version == kMinProtocolVersion);
+
+    // New v5 message types round-trip through the same framing.
+    ControlMessage nack{ControlType::Nack, 9, {1, 2, 3}};
+    const auto nackEncoded = EncodeControl(nack);
+    std::vector<std::uint8_t> nackStream(nackEncoded.begin(), nackEncoded.end());
+    const auto nackDecoded = TryReadControl(nackStream);
+    CHECK(nackDecoded && nackDecoded->type == ControlType::Nack && nackDecoded->payload == nack.payload);
 
     auto invalid = encoded;
     invalid[0] = 0xFF; invalid[1] = 0xFF; invalid[2] = 0xFF; invalid[3] = 0xFF;

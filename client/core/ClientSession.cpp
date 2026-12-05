@@ -1,6 +1,7 @@
 #include "client/core/ClientSession.hpp"
 
 #include "client/audio/BoundedQueue.hpp"
+#include "common/net/QualityStats.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -57,6 +58,13 @@ struct ClientSession::Impl {
     std::atomic_uint32_t nextVideoSequence{1};
     std::atomic_uint32_t nextVideoFrameId{1};
     std::atomic<double> videoBitrateBps{kDefaultVideoBitrateBps};
+    // AIMD controller for the outgoing video. The user-selected bitrate is the
+    // ceiling; the controller backs off when viewers report loss and grows back
+    // while the link stays healthy. Guarded because the UI thread changes the
+    // bounds while the video thread ticks it.
+    std::mutex abrMutex;
+    net::AdaptiveBitrate abr{500000.0, kDefaultVideoBitrateBps, kDefaultVideoBitrateBps};
+    std::uint64_t lastAbrMs{};
     std::mutex videoMutex;
     std::unordered_map<std::uint64_t, PendingVideoFrame> pendingVideo;
     std::deque<std::uint64_t> pendingOrder;
@@ -152,16 +160,47 @@ struct ClientSession::Impl {
         if (callback) callback(complete);
     }
 
+    // Samples the receiver reports roughly once a second and adjusts the video
+    // target. Called from the video thread only; the mutex protects the
+    // controller from a concurrent SetVideoBitrate() on the UI thread.
+    void UpdateAdaptiveBitrate() {
+        const auto now = NowMilliseconds();
+        if (lastAbrMs != 0 && now - lastAbrMs < 1000) return;
+        lastAbrMs = now;
+        const auto summary = network.Snapshot();
+        {
+            std::lock_guard lock(abrMutex);
+            abr.OnReport(summary.outboundLoss, now);
+            abr.Tick(now);
+        }
+        // Audio follows the same congestion signal, but with a hard floor: a
+        // dropped video frame is cosmetic, dropped speech is not.
+        const int opusBitrate = summary.outboundLoss >= 0.08 ? 16000
+                               : summary.outboundLoss >= 0.02 ? 24000
+                                                              : 32000;
+        voice.SetMicrophoneBitrate(opusBitrate);
+    }
+
+    [[nodiscard]] double EffectiveVideoBitrate() {
+        std::lock_guard lock(abrMutex);
+        return abr.TargetBps();
+    }
+
     void StartVideoThread() {
         videoStopping.store(false);
+        lastAbrMs = 0;
         videoQueue.Reopen();
         videoQueue.Clear();
         videoThread = std::thread([this] {
             const auto fragmentBytes = kVideoPayloadBytes;
             while (!videoStopping.load()) {
                 VideoJob job;
-                if (!videoQueue.WaitPop(job, std::chrono::milliseconds(100))) continue;
+                if (!videoQueue.WaitPop(job, std::chrono::milliseconds(100))) {
+                    UpdateAdaptiveBitrate();
+                    continue;
+                }
                 if (videoStopping.load()) break;
+                UpdateAdaptiveBitrate();
                 if (job.jpeg.empty() || job.jpeg.size() > protocol::kMaxVideoFrameBytes) continue;
 
                 const auto fragmentCount = (job.jpeg.size() + fragmentBytes - 1) / fragmentBytes;
@@ -170,7 +209,7 @@ struct ClientSession::Impl {
                 const auto timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
                 const auto flags = static_cast<std::uint8_t>(job.keyframe ? protocol::kMediaFlagKeyframe : 0);
-                const auto bitrate = std::max(500000.0, videoBitrateBps.load());
+                const auto bitrate = std::max(500000.0, EffectiveVideoBitrate());
 
                 auto nextSend = std::chrono::steady_clock::now();
                 for (std::size_t index = 0; index < fragmentCount && !videoStopping.load(); ++index) {
@@ -376,8 +415,16 @@ bool ClientSession::SendVideoFrame(const std::span<const std::uint8_t> jpeg, con
 }
 
 void ClientSession::SetVideoBitrate(const double bitrateBps) noexcept {
-    impl_->videoBitrateBps.store(bitrateBps > 0.0 ? bitrateBps : kDefaultVideoBitrateBps);
+    const auto ceiling = bitrateBps > 0.0 ? bitrateBps : kDefaultVideoBitrateBps;
+    impl_->videoBitrateBps.store(ceiling);
+    std::lock_guard lock(impl_->abrMutex);
+    impl_->abr.SetBounds(std::min(500000.0, ceiling), ceiling);
+    impl_->abr.SetTarget(ceiling);
 }
+
+void ClientSession::SetForceTcpMedia(const bool force) { impl_->network.SetForceTcpMedia(force); }
+bool ClientSession::ForceTcpMedia() const noexcept { return impl_->network.ForceTcpMedia(); }
+NetworkSummary ClientSession::NetworkSnapshot() const { return impl_->network.Snapshot(); }
 
 bool ClientSession::RequestKeyframe(const std::uint32_t targetSessionId) {
     return impl_->network.RequestKeyframe(targetSessionId);

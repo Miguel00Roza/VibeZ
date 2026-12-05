@@ -81,6 +81,10 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
     settings.video.captureGpu = ini.value(QStringLiteral("captureGpu"), true).toBool();
     ini.endGroup();
 
+    ini.beginGroup(QStringLiteral("network"));
+    settings.network.forceTcpMedia = ini.value(QStringLiteral("forceTcpMedia"), false).toBool();
+    ini.endGroup();
+
     ini.beginGroup(QStringLiteral("pushToTalk"));
     settings.pushToTalk.enabled = ini.value(QStringLiteral("enabled"), false).toBool();
     const QString shortcut = ini.value(QStringLiteral("shortcut")).toString().trimmed();
@@ -169,6 +173,10 @@ void AppSettings::SaveTo(const QString& path) const {
     ini.setValue(QStringLiteral("maxWidth"), video.maxWidth);
     ini.setValue(QStringLiteral("bitrateMbps"), video.bitrateMbps);
     ini.setValue(QStringLiteral("captureGpu"), video.captureGpu);
+    ini.endGroup();
+
+    ini.beginGroup(QStringLiteral("network"));
+    ini.setValue(QStringLiteral("forceTcpMedia"), network.forceTcpMedia);
     ini.endGroup();
 
     ini.beginGroup(QStringLiteral("pushToTalk"));

@@ -5,7 +5,7 @@ namespace {
 constexpr std::size_t kControlHeaderSize = 4 + 2 + 1 + 4 + 4;
 
 bool IsControlType(const std::uint8_t value) {
-    return value >= static_cast<std::uint8_t>(ControlType::Hello) && value <= static_cast<std::uint8_t>(ControlType::Typing);
+    return value >= static_cast<std::uint8_t>(ControlType::Hello) && value <= static_cast<std::uint8_t>(ControlType::TcpMedia);
 }
 bool IsMediaType(const std::uint8_t value) {
     return value == static_cast<std::uint8_t>(MediaType::Audio) ||
@@ -58,9 +58,12 @@ std::size_t Reader::Remaining() const noexcept { return bytes_.size() - offset_;
 
 std::vector<std::uint8_t> EncodeControl(const ControlMessage& message) {
     if (message.payload.size() > kMaxControlPayload || !IsControlType(static_cast<std::uint8_t>(message.type))) return {};
+    const auto version = (message.version >= kMinProtocolVersion && message.version <= kProtocolVersion)
+                             ? message.version
+                             : kProtocolVersion;
     Writer body;
     body.U32(kControlMagic);
-    body.U16(kProtocolVersion);
+    body.U16(version);
     body.U8(static_cast<std::uint8_t>(message.type));
     body.U32(message.requestId);
     body.U32(static_cast<std::uint32_t>(message.payload.size()));
@@ -78,8 +81,9 @@ std::optional<ControlMessage> DecodeControl(const std::span<const std::uint8_t> 
     std::uint16_t version;
     std::uint8_t rawType;
     if (!reader.U32(magic) || !reader.U16(version) || !reader.U8(rawType) || !reader.U32(requestId) || !reader.U32(payloadSize)) return std::nullopt;
-    if (magic != kControlMagic || version != kProtocolVersion || !IsControlType(rawType) || payloadSize > kMaxControlPayload || reader.Remaining() != payloadSize) return std::nullopt;
-    ControlMessage message{static_cast<ControlType>(rawType), requestId, {}};
+    if (magic != kControlMagic || version < kMinProtocolVersion || version > kProtocolVersion || !IsControlType(rawType) ||
+        payloadSize > kMaxControlPayload || reader.Remaining() != payloadSize) return std::nullopt;
+    ControlMessage message{static_cast<ControlType>(rawType), requestId, {}, version};
     message.payload.assign(packet.end() - static_cast<std::ptrdiff_t>(payloadSize), packet.end());
     return message;
 }
@@ -102,7 +106,10 @@ std::vector<std::uint8_t> EncodeMediaHeader(const MediaHeader& header) {
     if (!IsValidMediaHeader(header)) return {};
     Writer writer;
     writer.U32(kMediaMagic);
-    writer.U16(kProtocolVersion);
+    // Keep the media header at v4: the relay forwards datagrams verbatim, so a
+    // v4 client in the same channel must still decode them. New behaviour lives
+    // in control messages instead of new header fields.
+    writer.U16(kMediaProtocolVersion);
     writer.U8(static_cast<std::uint8_t>(header.type));
     writer.U8(header.flags);
     writer.U32(header.sessionId);
@@ -125,8 +132,8 @@ std::optional<MediaHeader> DecodeMediaHeader(const std::span<const std::uint8_t>
     if (!reader.U32(magic) || !reader.U16(version) || !reader.U8(rawType) || !reader.U8(flags) ||
         !reader.U32(sessionId) || !reader.U32(sequence) || !reader.U64(timestamp) || !reader.U32(frameId) ||
         !reader.U16(fragmentIndex) || !reader.U16(fragmentCount) || !reader.U16(payloadSize)) return std::nullopt;
-    if (magic != kMediaMagic || version != kProtocolVersion || !IsMediaType(rawType) || reader.Remaining() != payloadSize) return std::nullopt;
-    MediaHeader header{static_cast<MediaType>(rawType), sessionId, sequence, timestamp, payloadSize, flags, frameId, fragmentIndex, fragmentCount};
+    if (magic != kMediaMagic || version != kMediaProtocolVersion || !IsMediaType(rawType) || reader.Remaining() != payloadSize) return std::nullopt;
+    MediaHeader header{static_cast<MediaType>(rawType), sessionId, sequence, timestamp, payloadSize, flags, frameId, fragmentIndex, fragmentCount, version};
     if (!IsValidMediaHeader(header)) return std::nullopt;
     return header;
 }

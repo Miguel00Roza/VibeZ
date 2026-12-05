@@ -63,6 +63,10 @@ public:
     // Software gain applied to the microphone before Opus. 1.0 is unity.
     void SetMicrophoneGain(float gain);
     [[nodiscard]] float MicrophoneGain() const noexcept;
+    // Adaptive Opus bitrate (bps) applied on the encoder thread. The network
+    // layer nudges this down when peers report loss and back up when the link
+    // recovers. Clamped to a sane voice range.
+    void SetMicrophoneBitrate(int bitrate);
     // Echo cancellation, noise suppression, AGC and the VAD gate. Can be
     // changed live; the next captured frame uses the new switches.
     void SetAudioProcessing(const AudioProcessingSettings& settings);

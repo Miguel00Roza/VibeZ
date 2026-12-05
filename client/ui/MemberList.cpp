@@ -106,6 +106,19 @@ public:
                 nameRow->addWidget(live);
             }
         }
+        if (member.quality != 0) {
+            static const QColor kQualityColors[] = {QColor(theme::kMutedDim), QColor(theme::kGreen),
+                                                    QColor(theme::kYellow), QColor(theme::kRed)};
+            auto* qualityDot = new QLabel;
+            const int index = std::clamp(member.quality, 1, 3);
+            qualityDot->setFixedSize(8, 8);
+            qualityDot->setStyleSheet(QStringLiteral("background:%1; border-radius:4px;")
+                                          .arg(kQualityColors[index].name()));
+            qualityDot->setToolTip(member.qualityText.isEmpty()
+                                       ? QStringLiteral("Qualidade da conexão")
+                                       : member.qualityText);
+            nameRow->addWidget(qualityDot);
+        }
         nameRow->addStretch(1);
         textColumn->addLayout(nameRow);
 

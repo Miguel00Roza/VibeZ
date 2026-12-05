@@ -24,7 +24,7 @@ struct UserInfo {
 };
 
 struct NetworkEvent {
-    enum class Type { StateChanged, HelloAccepted, ChannelsUpdated, PresenceUpdated, Error, KeyframeRequest, ChatMessage, Typing };
+    enum class Type { StateChanged, HelloAccepted, ChannelsUpdated, PresenceUpdated, Error, KeyframeRequest, ChatMessage, Typing, TransportChanged };
     Type type{};
     ConnectionState state{ConnectionState::Disconnected};
     std::uint32_t sessionId{};

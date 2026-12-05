@@ -9,7 +9,13 @@
 
 namespace vibez::protocol {
 
-constexpr std::uint16_t kProtocolVersion = 4;
+// Control protocol v5 adds capability negotiation, latency/loss reports, NACK
+// retransmission and the TCP media fallback tunnel. The server still accepts v4
+// clients during the transition; media headers intentionally stay at v4 so the
+// datagram relay remains compatible with both versions.
+constexpr std::uint16_t kProtocolVersion = 5;
+constexpr std::uint16_t kMinProtocolVersion = 4;
+constexpr std::uint16_t kMediaProtocolVersion = 4;
 constexpr std::uint32_t kControlMagic = 0x56495A45; // "VIZE"
 constexpr std::uint32_t kMediaMagic = 0x565A4D31;   // "VZM1"
 constexpr std::size_t kMaxControlPayload = 64 * 1024;
@@ -27,15 +33,37 @@ constexpr std::uint8_t kMediaFlagKeyframe = 0x01;
 // and the screen-audio volume separately.
 constexpr std::uint8_t kMediaFlagSystemAudio = 0x02;
 
+// Feature bits exchanged in the v5 Hello. A peer must only receive messages it
+// advertised: the server drops stats/NACK traffic for v4 clients instead of
+// breaking their decoder.
+constexpr std::uint32_t kCapabilityStats = 1u << 0;
+constexpr std::uint32_t kCapabilityNack = 1u << 1;
+constexpr std::uint32_t kCapabilityTcpMedia = 1u << 2;
+constexpr std::uint32_t kCapabilityAdaptiveBitrate = 1u << 3;
+constexpr std::uint32_t kCapabilityIpv6 = 1u << 4;
+constexpr std::uint32_t kClientCapabilities =
+    kCapabilityStats | kCapabilityNack | kCapabilityTcpMedia | kCapabilityAdaptiveBitrate | kCapabilityIpv6;
+constexpr std::uint32_t kServerCapabilities = kClientCapabilities;
+
 enum class ControlType : std::uint8_t {
     Hello = 1, HelloAccepted = 2, Error = 3, CreateChannel = 4, RemoveChannel = 5,
     JoinChannel = 6, LeaveChannel = 7, ChannelSnapshot = 8, PresenceSnapshot = 9, SetMuted = 10,
     SetSharing = 11, RequestKeyframe = 12, ChatMessage = 13, Typing = 14,
+    // v5: latency probe, receiver statistics, retransmission requests and the
+    // length-prefixed media tunnel used when UDP is blocked.
+    Ping = 15, Pong = 16, ReceiverReport = 17, Nack = 18, TcpMedia = 19,
 };
 
 enum class MediaType : std::uint8_t { Audio = 1, Video = 2, Keepalive = 3 };
 
-struct ControlMessage { ControlType type{}; std::uint32_t requestId{}; std::vector<std::uint8_t> payload; };
+struct ControlMessage {
+    ControlType type{};
+    std::uint32_t requestId{};
+    std::vector<std::uint8_t> payload;
+    // Wire version read from the packet. Encoding defaults to the current
+    // version so existing aggregate initialisers keep working.
+    std::uint16_t version{kProtocolVersion};
+};
 
 struct MediaHeader {
     MediaType type{};
@@ -47,6 +75,7 @@ struct MediaHeader {
     std::uint32_t frameId{};
     std::uint16_t fragmentIndex{};
     std::uint16_t fragmentCount{1};
+    std::uint16_t version{kMediaProtocolVersion};
 
     [[nodiscard]] bool IsKeyframe() const noexcept { return (flags & kMediaFlagKeyframe) != 0; }
 };

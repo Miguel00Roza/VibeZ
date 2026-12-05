@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,15 @@ bool SetSockOptInt(SocketHandle socket, int level, int option, int value) noexce
 bool SetReuseAddress(SocketHandle socket) noexcept;
 
 [[nodiscard]] bool ParseIPv4(const std::string& text, in_addr& address) noexcept;
+
+// Dual-stack helpers. A socket bound to [::] with IPV6_V6ONLY disabled accepts
+// IPv4 peers as v4-mapped IPv6 addresses, so server code stores every peer as a
+// sockaddr_storage and compares hosts through these helpers instead of assuming
+// AF_INET.
+[[nodiscard]] SocketLength AddressLength(const sockaddr_storage& address) noexcept;
+void SetAddressPort(sockaddr_storage& address, std::uint16_t port) noexcept;
+// True when both addresses refer to the same host, normalising v4-mapped IPv6.
+[[nodiscard]] bool SameHost(const sockaddr_storage& a, const sockaddr_storage& b) noexcept;
 
 // Non-loopback, non-any IPv4 addresses of the machine, sorted and unique.
 [[nodiscard]] std::vector<std::string> LocalIpv4Addresses();

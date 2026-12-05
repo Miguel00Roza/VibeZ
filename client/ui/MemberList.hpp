@@ -22,6 +22,10 @@ struct MemberView {
     int volume{100};
     int screenVolume{100};
     float level{};
+    // 0 = no data yet, 1 = good, 2 = fair, 3 = poor. Derived from ping/loss in
+    // MainWindow and rendered as a small coloured dot with a tooltip.
+    int quality{};
+    QString qualityText;
 };
 
 // Discord-style participant list: round avatar with initials, a green ring while

@@ -32,6 +32,11 @@ VoiceEncoder::VoiceEncoder(const int bitrate, const bool music, const bool dtx) 
 }
 VoiceEncoder::~VoiceEncoder() { if (encoder_) opus_encoder_destroy(encoder_); }
 
+bool VoiceEncoder::SetBitrate(const int bitrate) noexcept {
+    if (!encoder_) return false;
+    return opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(bitrate)) == OPUS_OK;
+}
+
 std::vector<std::uint8_t> VoiceEncoder::Encode(const std::span<const std::int16_t> pcm) const {
     if (pcm.size() != kFrameSamples) throw std::invalid_argument("Opus voice frames must contain exactly 960 mono samples");
     std::vector<std::uint8_t> packet(4000);

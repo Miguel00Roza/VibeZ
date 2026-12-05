@@ -25,8 +25,11 @@ constexpr std::size_t kMaxDatagramsPerDrain = 512;
 struct Channel { std::uint32_t id; std::string name; };
 struct Session {
     net::SocketHandle socket{net::kInvalidSocket};
-    sockaddr_in tcpAddress{};
-    sockaddr_in udpAddress{};
+    // Dual-stack: an IPv4 peer accepted on a [::] listener shows up as a
+    // v4-mapped sockaddr_in6, so peers are stored as sockaddr_storage and the
+    // length is derived from the family when sending.
+    sockaddr_storage tcpAddress{};
+    sockaddr_storage udpAddress{};
     std::uint32_t id{};
     std::uint32_t channel{};
     std::string name;
@@ -35,6 +38,11 @@ struct Session {
     std::uint16_t shareWidth{};
     std::uint16_t shareHeight{};
     bool authenticated{};
+    // v4 clients keep working during the transition. Replies are encoded with
+    // the version the client used, and v5-only traffic is filtered by
+    // capabilities so an old decoder never sees an unknown message.
+    std::uint16_t protocolVersion{protocol::kProtocolVersion};
+    std::uint32_t capabilities{};
     std::vector<std::uint8_t> received;
 };
 
@@ -75,8 +83,19 @@ struct Server::Impl {
     }
 
     void Send(const Session& session, const ControlType type, const std::uint32_t requestId, const std::vector<std::uint8_t>& payload) {
-        const auto packet = protocol::EncodeControl({type, requestId, payload});
+        const auto packet = protocol::EncodeControl({type, requestId, payload, session.protocolVersion});
         if (!packet.empty()) SendAll(session.socket, packet);
+    }
+
+    [[nodiscard]] Session* FindPeer(const Session& from, const std::uint32_t id) {
+        const auto it = std::find_if(sessions.begin(), sessions.end(), [&](const auto& pair) {
+            return pair.second.authenticated && pair.second.id == id && pair.second.channel == from.channel;
+        });
+        return it == sessions.end() ? nullptr : &it->second;
+    }
+
+    [[nodiscard]] static bool Supports(const Session& session, const std::uint32_t capability) {
+        return session.protocolVersion >= 5 && (session.capabilities & capability) != 0;
     }
 
     void SendError(const Session& session, const std::uint32_t requestId, const std::string& text) {
@@ -147,14 +166,29 @@ struct Server::Impl {
 
     void HandleHello(Session& session, const ControlMessage& message) {
         protocol::Reader reader(message.payload); std::string name; std::uint16_t udpPort{}; std::string token;
-        if (!reader.String(name, 32) || name.empty() || !reader.U16(udpPort) || udpPort == 0 || !reader.String(token, 128) || reader.Remaining() != 0) {
+        std::uint32_t capabilities{};
+        if (!reader.String(name, 32) || name.empty() || !reader.U16(udpPort) || udpPort == 0 || !reader.String(token, 128)) {
             SendError(session, message.requestId, "Invalid hello payload"); return;
         }
+        // v5 appends the capability mask. A v5 client that omits it is treated
+        // as having no optional features instead of being rejected.
+        if (message.version >= 5 && reader.Remaining() >= 4) {
+            if (!reader.U32(capabilities)) { SendError(session, message.requestId, "Invalid hello capabilities"); return; }
+        }
+        if (reader.Remaining() != 0) { SendError(session, message.requestId, "Invalid hello payload"); return; }
+
+        session.protocolVersion = message.version;
+        session.capabilities = capabilities;
         session.name = std::move(name); session.id = nextSessionId++; session.channel = kLobbyChannel; session.authenticated = true;
-        session.udpAddress = session.tcpAddress; session.udpAddress.sin_port = htons(udpPort);
+        session.udpAddress = session.tcpAddress; net::SetAddressPort(session.udpAddress, udpPort);
         protocol::Writer accepted; accepted.U32(session.id); accepted.U32(kLobbyChannel);
+        if (session.protocolVersion >= 5) {
+            accepted.U32(protocol::kServerCapabilities);
+            accepted.U16(protocol::kProtocolVersion);
+        }
         Send(session, ControlType::HelloAccepted, message.requestId, accepted.Data());
-        std::cerr << "Client connected: " << session.name << " (#" << session.id << ")\n";
+        std::cerr << "Client connected: " << session.name << " (#" << session.id << ", protocol v"
+                  << session.protocolVersion << ")\n";
         BroadcastChannels(); BroadcastPresence();
     }
 
@@ -235,7 +269,120 @@ struct Server::Impl {
             BroadcastChannel(session.channel, ControlType::Typing, payload.Data());
             break;
         }
+        case ControlType::Ping: {
+            std::uint32_t targetId{};
+            std::uint64_t nonce{};
+            if (!reader.U32(targetId) || !reader.U64(nonce) || reader.Remaining() != 0) {
+                SendError(session, message.requestId, "Invalid ping");
+                return;
+            }
+            // Target 0 measures the client <-> server path directly.
+            if (targetId == 0) {
+                protocol::Writer pong;
+                pong.U32(0);
+                pong.U64(nonce);
+                Send(session, ControlType::Pong, message.requestId, pong.Data());
+                return;
+            }
+            Session* peer = FindPeer(session, targetId);
+            if (!peer) return; // Best effort: a vanished peer must not spam errors.
+            protocol::Writer ping;
+            ping.U32(session.id);
+            ping.U64(nonce);
+            Send(*peer, ControlType::Ping, 0, ping.Data());
+            break;
+        }
+        case ControlType::Pong: {
+            std::uint32_t targetId{};
+            std::uint64_t nonce{};
+            if (!reader.U32(targetId) || !reader.U64(nonce) || reader.Remaining() != 0) {
+                SendError(session, message.requestId, "Invalid pong");
+                return;
+            }
+            Session* peer = FindPeer(session, targetId);
+            if (!peer) return;
+            protocol::Writer pong;
+            pong.U32(session.id);
+            pong.U64(nonce);
+            Send(*peer, ControlType::Pong, 0, pong.Data());
+            break;
+        }
+        case ControlType::ReceiverReport: {
+            std::uint32_t targetId{};
+            if (!reader.U32(targetId) || reader.Remaining() == 0) {
+                SendError(session, message.requestId, "Invalid receiver report");
+                return;
+            }
+            Session* peer = FindPeer(session, targetId);
+            if (!peer || !Supports(*peer, protocol::kCapabilityStats)) return;
+            protocol::Writer report;
+            report.U32(session.id);
+            report.Bytes(std::span<const std::uint8_t>(message.payload.data() + 4, message.payload.size() - 4));
+            Send(*peer, ControlType::ReceiverReport, 0, report.Data());
+            break;
+        }
+        case ControlType::Nack: {
+            std::uint32_t targetId{};
+            if (!reader.U32(targetId) || reader.Remaining() == 0) {
+                SendError(session, message.requestId, "Invalid NACK");
+                return;
+            }
+            Session* peer = FindPeer(session, targetId);
+            if (!peer || !Supports(*peer, protocol::kCapabilityNack)) return;
+            protocol::Writer nack;
+            nack.U32(session.id);
+            nack.Bytes(std::span<const std::uint8_t>(message.payload.data() + 4, message.payload.size() - 4));
+            Send(*peer, ControlType::Nack, 0, nack.Data());
+            break;
+        }
+        case ControlType::TcpMedia: {
+            if (!Supports(session, protocol::kCapabilityTcpMedia)) {
+                SendError(session, message.requestId, "TCP media not negotiated");
+                return;
+            }
+            if (message.payload.size() < protocol::kMediaHeaderSize ||
+                message.payload.size() > protocol::kMaxMediaDatagram) {
+                SendError(session, message.requestId, "Invalid TCP media packet");
+                return;
+            }
+            const auto header = protocol::DecodeMediaHeader(message.payload);
+            if (!header || header->sessionId != session.id || header->type == protocol::MediaType::Keepalive) {
+                SendError(session, message.requestId, "Invalid TCP media packet");
+                return;
+            }
+            if (header->type == protocol::MediaType::Video) {
+                if (!session.sharing) return;
+                if (web) hub->PushFragment(*header, std::span<const std::uint8_t>(message.payload).subspan(protocol::kMediaHeaderSize));
+            } else {
+                const bool systemAudio = (header->flags & protocol::kMediaFlagSystemAudio) != 0;
+                if (systemAudio) {
+                    if (!session.sharing) return;
+                    if (web) audioHub->PushPacket(*header, std::span<const std::uint8_t>(message.payload).subspan(protocol::kMediaHeaderSize));
+                } else if (session.muted) {
+                    return;
+                }
+            }
+            RelayTcpMedia(session, message.payload);
+            break;
+        }
         default: SendError(session, message.requestId, "Message not permitted"); break;
+        }
+    }
+
+    // Relays an already framed media datagram that arrived over the TCP
+    // fallback. Capable recipients keep it on TCP; v4 recipients get the raw
+    // datagram over UDP so the relay still works in a mixed-version channel.
+    void RelayTcpMedia(const Session& source, const std::vector<std::uint8_t>& payload) {
+        if (payload.empty()) return;
+        for (auto& [socket, recipient] : sessions) {
+            if (!recipient.authenticated || recipient.id == source.id || recipient.channel != source.channel) continue;
+            if (Supports(recipient, protocol::kCapabilityTcpMedia)) {
+                Send(recipient, ControlType::TcpMedia, 0, payload);
+            } else {
+                net::SendToBytes(udpSocket, payload.data(), payload.size(), 0,
+                                 reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
+                                 net::AddressLength(recipient.udpAddress));
+            }
         }
     }
 
@@ -254,7 +401,7 @@ struct Server::Impl {
             if (!recipient.authenticated || recipient.id == sourceId || recipient.channel != channelId) continue;
             net::SendToBytes(udpSocket, data, size, 0,
                              reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
-                             static_cast<net::SocketLength>(sizeof(recipient.udpAddress)));
+                             net::AddressLength(recipient.udpAddress));
         }
     }
 
@@ -270,7 +417,7 @@ struct Server::Impl {
         for (std::size_t processed = 0; processed < kMaxDatagramsPerDrain; ++processed) {
             if (net::SelectReadable(udpSocket, 0) <= 0) break;
 
-            sockaddr_in sender{};
+            sockaddr_storage sender{};
             net::SocketLength senderSize = sizeof(sender);
             const int received = net::RecvFromBytes(udpSocket, buffer.data(), buffer.size(), 0,
                                                     reinterpret_cast<sockaddr*>(&sender), &senderSize);
@@ -291,13 +438,21 @@ struct Server::Impl {
             // The UDP sender must come from the same host as the TCP session.
             // NAT changes the port but not the public address, so this keeps
             // relayed media authenticated without trusting the advertised port.
-            if (sender.sin_addr.s_addr != source->second.tcpAddress.sin_addr.s_addr) continue;
+            if (!net::SameHost(sender, source->second.tcpAddress)) continue;
 
             // Always learn the real UDP endpoint (including NAT-mapped ports)
             // so relayed media goes back to where the packet actually came from.
             source->second.udpAddress = sender;
 
-            if (header->type == protocol::MediaType::Keepalive) continue;
+            if (header->type == protocol::MediaType::Keepalive) {
+                // Echo the empty datagram back. The client uses the echo to
+                // prove the UDP path works end to end and only falls back to
+                // the TCP media tunnel when nothing arrives.
+                net::SendToBytes(udpSocket, packet.data(), packet.size(), 0,
+                                 reinterpret_cast<const sockaddr*>(&source->second.udpAddress),
+                                 net::AddressLength(source->second.udpAddress));
+                continue;
+            }
             if (header->type == protocol::MediaType::Video) {
                 if (!source->second.sharing) continue;
                 // Feed the browser viewer before relaying: the frames are
@@ -355,20 +510,86 @@ bool Server::Run() {
         if (impl_->tcpListener != net::kInvalidSocket) net::CloseSocket(impl_->tcpListener);
         if (impl_->udpSocket != net::kInvalidSocket) net::CloseSocket(impl_->udpSocket);
     };
-    impl_->tcpListener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    impl_->udpSocket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (impl_->tcpListener == net::kInvalidSocket || impl_->udpSocket == net::kInvalidSocket) { std::cerr << "Socket creation failed\n"; cleanup(); return false; }
+    // Try a dual-stack IPv6 listener first so clients can reach the server over
+    // IPv4 or IPv6 with one port. If the stack has IPv6 disabled, fall back to
+    // the historical IPv4-only listener instead of failing to start.
+    impl_->tcpListener = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (impl_->tcpListener != net::kInvalidSocket) {
+        net::SetSockOptInt(impl_->tcpListener, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+        net::SetReuseAddress(impl_->tcpListener);
+        sockaddr_in6 address{};
+        address.sin6_family = AF_INET6;
+        address.sin6_addr = in6addr_any;
+        address.sin6_port = htons(port_);
+        if (::bind(impl_->tcpListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError ||
+            ::listen(impl_->tcpListener, SOMAXCONN) == net::kSocketError) {
+            net::CloseSocket(impl_->tcpListener);
+            impl_->tcpListener = net::kInvalidSocket;
+        }
+    }
+    if (impl_->tcpListener == net::kInvalidSocket) {
+        impl_->tcpListener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (impl_->tcpListener == net::kInvalidSocket) {
+            std::cerr << "Socket creation failed\n";
+            cleanup();
+            return false;
+        }
+        net::SetReuseAddress(impl_->tcpListener);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_ANY);
+        address.sin_port = htons(port_);
+        if (::bind(impl_->tcpListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError ||
+            ::listen(impl_->tcpListener, SOMAXCONN) == net::kSocketError) {
+            std::cerr << "Cannot bind TCP port " << port_ << " (error " << net::LastSocketError() << ")\n";
+            cleanup();
+            return false;
+        }
+    }
+
+    // Match the TCP socket's family when possible so a v4-mapped TCP peer is
+    // also a v4-mapped UDP peer. SameHost() normalises either way, but keeping
+    // both sockets dual-stack avoids surprising address forms.
+    const bool ipv6 = impl_->tcpListener != net::kInvalidSocket &&
+                      [](const net::SocketHandle socket) {
+                          sockaddr_storage local{};
+                          net::SocketLength length = sizeof(local);
+                          return ::getsockname(socket, reinterpret_cast<sockaddr*>(&local), &length) == 0 &&
+                                 local.ss_family == AF_INET6;
+                      }(impl_->tcpListener);
+    if (ipv6) {
+        impl_->udpSocket = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        if (impl_->udpSocket != net::kInvalidSocket) {
+            net::SetSockOptInt(impl_->udpSocket, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+            sockaddr_in6 address{};
+            address.sin6_family = AF_INET6;
+            address.sin6_addr = in6addr_any;
+            address.sin6_port = htons(port_);
+            if (::bind(impl_->udpSocket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError) {
+                net::CloseSocket(impl_->udpSocket);
+                impl_->udpSocket = net::kInvalidSocket;
+            }
+        }
+    }
+    if (impl_->udpSocket == net::kInvalidSocket) {
+        impl_->udpSocket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (impl_->udpSocket == net::kInvalidSocket) {
+            std::cerr << "Socket creation failed\n";
+            cleanup();
+            return false;
+        }
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_ANY);
+        address.sin_port = htons(port_);
+        if (::bind(impl_->udpSocket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError) {
+            std::cerr << "Cannot bind UDP port " << port_ << " (error " << net::LastSocketError() << ")\n";
+            cleanup();
+            return false;
+        }
+    }
     net::SetSockOptInt(impl_->udpSocket, SOL_SOCKET, SO_RCVBUF, kUdpSocketBufferBytes);
     net::SetSockOptInt(impl_->udpSocket, SOL_SOCKET, SO_SNDBUF, kUdpSocketBufferBytes);
-    net::SetReuseAddress(impl_->tcpListener);
-    sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_ANY); address.sin_port = htons(port_);
-    if (::bind(impl_->tcpListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError ||
-        ::listen(impl_->tcpListener, SOMAXCONN) == net::kSocketError ||
-        ::bind(impl_->udpSocket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == net::kSocketError) {
-        std::cerr << "Cannot bind TCP/UDP port " << port_ << " (error " << net::LastSocketError() << ")\n";
-        cleanup();
-        return false;
-    }
     std::cout << "VibeZ server listening on TCP/UDP " << port_ << "\n";
     const auto addresses = net::LocalIpv4Addresses();
     if (addresses.empty()) {
@@ -414,7 +635,7 @@ bool Server::Run() {
         }
         if (net::SelectReadableSet(&readable, highest, 200) == net::kSocketError) break;
         if (FD_ISSET(impl_->tcpListener, &readable)) {
-            sockaddr_in remote{};
+            sockaddr_storage remote{};
             net::SocketLength size = sizeof(remote);
             const auto socket = ::accept(impl_->tcpListener, reinterpret_cast<sockaddr*>(&remote), &size);
             if (socket != net::kInvalidSocket) impl_->sessions.emplace(socket, Session{socket, remote});

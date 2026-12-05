@@ -22,6 +22,36 @@ struct NetworkConfig {
     std::string nickname{"Guest"};
     std::string token;
     bool autoReconnect{true};
+    // Force the TCP media tunnel even when UDP is healthy. The tunnel is also
+    // selected automatically when the server advertises support and no UDP
+    // keepalive echo arrives.
+    bool forceTcpMedia{false};
+};
+
+struct PeerNetworkStats {
+    std::uint32_t userId{};
+    double rttMs{-1.0};
+    double lossFraction{};
+    double jitterMs{};
+    double bitrateBps{};
+    bool video{};
+    bool audio{};
+};
+
+// Read-only view of the transport used by the statistics panel. It is sampled
+// from the worker-owned counters and never gates the media path.
+struct NetworkSummary {
+    bool running{};
+    bool udpVerified{};
+    bool tcpMedia{};
+    std::uint16_t protocolVersion{};
+    double serverRttMs{-1.0};
+    double outboundLoss{};
+    std::uint64_t bytesSent{};
+    std::uint64_t bytesReceived{};
+    std::uint64_t nacksSent{};
+    std::uint64_t retransmits{};
+    std::vector<PeerNetworkStats> peers;
 };
 
 // A fully validated media datagram. The payload excludes the protocol header.
@@ -80,6 +110,13 @@ public:
 
     void SetAudioSink(MediaSink sink);
     void SetVideoSink(MediaSink sink);
+
+    // Runtime toggle for the settings dialog. Forcing TCP keeps media on the
+    // control connection; turning it off returns to UDP (or to the automatic
+    // fallback when the UDP path is still unverified).
+    void SetForceTcpMedia(bool force);
+    [[nodiscard]] bool ForceTcpMedia() const noexcept;
+    [[nodiscard]] NetworkSummary Snapshot() const;
 
     [[nodiscard]] std::optional<NetworkEvent> TryPopEvent();
     [[nodiscard]] std::vector<NetworkEvent> PopEvents();

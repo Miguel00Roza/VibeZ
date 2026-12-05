@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstring>
 
 #ifndef _WIN32
 #include <ifaddrs.h>
@@ -190,6 +191,47 @@ bool ParseIPv4(const std::string& text, in_addr& address) noexcept {
 #else
     return ::inet_pton(AF_INET, text.c_str(), &address) == 1;
 #endif
+}
+
+SocketLength AddressLength(const sockaddr_storage& address) noexcept {
+    if (address.ss_family == AF_INET6) return static_cast<SocketLength>(sizeof(sockaddr_in6));
+    if (address.ss_family == AF_INET) return static_cast<SocketLength>(sizeof(sockaddr_in));
+    return static_cast<SocketLength>(sizeof(sockaddr_storage));
+}
+
+void SetAddressPort(sockaddr_storage& address, const std::uint16_t port) noexcept {
+    if (address.ss_family == AF_INET6) {
+        reinterpret_cast<sockaddr_in6&>(address).sin6_port = htons(port);
+    } else if (address.ss_family == AF_INET) {
+        reinterpret_cast<sockaddr_in&>(address).sin_port = htons(port);
+    }
+}
+
+bool SameHost(const sockaddr_storage& a, const sockaddr_storage& b) noexcept {
+    const auto hostV4 = [](const sockaddr_storage& source, in_addr& out) -> bool {
+        if (source.ss_family == AF_INET) {
+            out = reinterpret_cast<const sockaddr_in&>(source).sin_addr;
+            return true;
+        }
+        if (source.ss_family == AF_INET6) {
+            const auto& address = reinterpret_cast<const sockaddr_in6&>(source);
+            if (IN6_IS_ADDR_V4MAPPED(&address.sin6_addr)) {
+                std::memcpy(&out, address.sin6_addr.s6_addr + 12, sizeof(out));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    in_addr aV4{};
+    in_addr bV4{};
+    if (hostV4(a, aV4) && hostV4(b, bV4)) return aV4.s_addr == bV4.s_addr;
+    if (a.ss_family == AF_INET6 && b.ss_family == AF_INET6) {
+        const auto& a6 = reinterpret_cast<const sockaddr_in6&>(a);
+        const auto& b6 = reinterpret_cast<const sockaddr_in6&>(b);
+        return std::memcmp(&a6.sin6_addr, &b6.sin6_addr, sizeof(a6.sin6_addr)) == 0;
+    }
+    return false;
 }
 
 std::vector<std::string> LocalIpv4Addresses() {

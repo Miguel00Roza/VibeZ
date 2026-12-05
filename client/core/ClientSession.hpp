@@ -90,6 +90,10 @@ public:
     bool RequestKeyframe(std::uint32_t targetSessionId);
     bool SendChat(const std::string& text);
     bool SendTyping();
+    // Transport control and read-only statistics used by the network panel.
+    void SetForceTcpMedia(bool force);
+    [[nodiscard]] bool ForceTcpMedia() const noexcept;
+    [[nodiscard]] NetworkSummary NetworkSnapshot() const;
     using VideoFrameCallback = std::function<void(const VideoFrame&)>;
     void SetVideoFrameCallback(VideoFrameCallback callback);
 

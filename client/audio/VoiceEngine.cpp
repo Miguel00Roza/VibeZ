@@ -66,6 +66,7 @@ struct VoiceEngine::Impl {
     std::atomic<std::uint64_t> receivedSystemPackets{};
     std::atomic<std::uint32_t> micSequence{};
     std::atomic<std::uint32_t> systemSequence{};
+    std::atomic<int> requestedMicBitrate{32000};
     std::mutex sendMutex;
     SendCallback send;
     std::thread encodeThread;
@@ -160,6 +161,7 @@ struct VoiceEngine::Impl {
     void StartEncodeThread() {
         encodeThread = std::thread([this] {
             AudioThreadScope audioThread;
+            int appliedMicBitrate = 32000;
             while (!stopping.load()) {
                 CapturedFrame frame;
                 if (!encodeQueue.WaitPop(frame, std::chrono::milliseconds(100))) continue;
@@ -176,6 +178,10 @@ struct VoiceEngine::Impl {
                         micProcessor.Process(frame.samples, processed);
                         localLevel.store(RmsLevel(processed));
                         encoded.sequence = micSequence.fetch_add(1);
+                        const int requested = requestedMicBitrate.load();
+                        if (requested != appliedMicBitrate && micEncoder->SetBitrate(requested)) {
+                            appliedMicBitrate = requested;
+                        }
                         encoded.payload = micEncoder->Encode(processed);
                     }
                 } catch (...) {
@@ -250,6 +256,7 @@ bool VoiceEngine::Start(const AudioConfig& config, SendCallback send, std::strin
         impl_->send = std::move(send);
     }
     try {
+        impl_->requestedMicBitrate.store(32000);
         impl_->micEncoder = std::make_unique<VoiceEncoder>(32000, false, true);
         impl_->systemEncoder = std::make_unique<VoiceEncoder>(kSystemAudioBitrate, true);
     } catch (const std::exception& exception) {
@@ -368,6 +375,12 @@ void VoiceEngine::SetMicrophoneGain(const float gain) {
 }
 
 float VoiceEngine::MicrophoneGain() const noexcept { return impl_->microphoneGain.load(); }
+
+void VoiceEngine::SetMicrophoneBitrate(const int bitrate) {
+    // 16..48 kbps keeps voice intelligible without competing with video for a
+    // congested uplink.
+    impl_->requestedMicBitrate.store(std::clamp(bitrate, 16000, 48000));
+}
 
 void VoiceEngine::SetAudioProcessing(const AudioProcessingSettings& settings) {
     impl_->config.processing = settings;

@@ -2,6 +2,7 @@
 
 #include "client/net/EventQueue.hpp"
 #include "common/ReconnectPolicy.hpp"
+#include "common/net/QualityStats.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -10,8 +11,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace vibez::client {
@@ -28,6 +32,24 @@ constexpr std::size_t kMaxChannels = 1024;
 constexpr int kUdpSocketBufferBytes = 4 * 1024 * 1024;
 constexpr std::size_t kMaxDatagramsPerDrain = 256;
 constexpr auto kKeepaliveInterval = std::chrono::seconds(5);
+constexpr auto kReportInterval = std::chrono::seconds(1);
+constexpr auto kPingInterval = std::chrono::seconds(2);
+constexpr auto kNackInterval = std::chrono::milliseconds(30);
+constexpr auto kUdpProbeTimeout = std::chrono::milliseconds(4000);
+constexpr auto kUdpEchoTimeout = std::chrono::milliseconds(6000);
+constexpr std::size_t kMaxTxVideoPackets = 512;
+constexpr std::uint64_t kTxVideoWindowMs = 2000;
+constexpr std::size_t kMaxNackPerPeer = 256;
+constexpr std::size_t kMaxNackPerMessage = 64;
+// A burst of missing fragments means the picture will stay broken until a fresh
+// intra frame arrives, so ask the sender for one (rate-limited per peer).
+constexpr std::size_t kSmartKeyframeThreshold = 8;
+constexpr std::uint64_t kKeyframeRequestCooldownMs = 700;
+
+std::uint64_t NowMilliseconds() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 NetworkEvent MakeStateEvent(const ConnectionState value, const std::uint32_t attempt = 0) {
     NetworkEvent event;
@@ -37,23 +59,32 @@ NetworkEvent MakeStateEvent(const ConnectionState value, const std::uint32_t att
     return event;
 }
 
-bool ResolveServer(const std::string& host, const std::uint16_t port, sockaddr_in& address) {
+int AddressLength(const sockaddr_storage& address) {
+    if (address.ss_family == AF_INET) return static_cast<int>(sizeof(sockaddr_in));
+    if (address.ss_family == AF_INET6) return static_cast<int>(sizeof(sockaddr_in6));
+    return static_cast<int>(sizeof(sockaddr_storage));
+}
+
+bool ResolveServer(const std::string& host, const std::uint16_t port,
+                   std::vector<sockaddr_storage>& addresses) {
     addrinfo hints{};
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
     addrinfo* result = nullptr;
     const auto portText = std::to_string(port);
     if (getaddrinfo(host.c_str(), portText.c_str(), &hints, &result) != 0) return false;
-    bool resolved = false;
     for (const auto* entry = result; entry != nullptr; entry = entry->ai_next) {
-        if (entry->ai_family != AF_INET || entry->ai_addr == nullptr) continue;
-        address = *reinterpret_cast<const sockaddr_in*>(entry->ai_addr);
-        resolved = true;
-        break;
+        if (entry->ai_addr == nullptr ||
+            (entry->ai_family != AF_INET && entry->ai_family != AF_INET6)) {
+            continue;
+        }
+        sockaddr_storage address{};
+        std::memcpy(&address, entry->ai_addr, entry->ai_addrlen);
+        addresses.push_back(address);
     }
     freeaddrinfo(result);
-    return resolved;
+    return !addresses.empty();
 }
 
 std::string SocketErrorText(const char* operation) {
@@ -62,6 +93,31 @@ std::string SocketErrorText(const char* operation) {
 } // namespace
 
 struct NetworkClient::Impl {
+    struct PeerState {
+        std::uint32_t lastVideoSequence{};
+        bool hasVideoSequence{};
+        double rttMs{-1.0};
+        double lossFraction{};
+        double jitterMs{};
+        double bitrateBps{};
+        bool hasVideo{};
+        bool hasAudio{};
+        std::uint64_t lastKeyframeRequestMs{};
+        net::ReceiveQuality video;
+        net::ReceiveQuality audio;
+    };
+
+    struct TxPacket {
+        std::uint32_t sequence{};
+        std::uint64_t storedMs{};
+        std::vector<std::uint8_t> bytes;
+    };
+
+    struct PingEntry {
+        std::uint32_t target{};
+        std::uint64_t sentMs{};
+    };
+
     NetworkConfig config;
     std::thread thread;
     std::atomic_bool running{};
@@ -70,11 +126,18 @@ struct NetworkClient::Impl {
     std::atomic<ConnectionState> state{ConnectionState::Disconnected};
     std::atomic<std::uint32_t> sessionId{};
     std::atomic<std::uint32_t> nextRequestId{1};
+    std::atomic<std::uint16_t> negotiatedVersion{protocol::kProtocolVersion};
+    std::atomic<std::uint32_t> serverCapabilities{};
+    std::atomic_bool forceTcpMedia{};
+    std::atomic_bool useTcpMedia{};
+    std::atomic_bool udpVerified{};
+    std::atomic<std::uint64_t> lastUdpEchoMs{};
 
     mutable std::mutex socketMutex;
     SOCKET tcpSocket{INVALID_SOCKET};
     SOCKET udpSocket{INVALID_SOCKET};
-    sockaddr_in serverAddress{};
+    sockaddr_storage serverAddress{};
+    int serverAddressLength{};
 
     EventQueue<NetworkEvent> events{512};
 
@@ -82,7 +145,30 @@ struct NetworkClient::Impl {
     MediaSink audioSink;
     MediaSink videoSink;
 
+    mutable std::mutex peersMutex;
+    std::unordered_map<std::uint32_t, PeerState> peers;
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pendingNack;
+    std::vector<std::uint32_t> pendingKeyframe;
+
+    std::mutex txMutex;
+    std::deque<TxPacket> txVideoBuffer;
+
+    std::mutex pingMutex;
+    std::unordered_map<std::uint64_t, PingEntry> pendingPings;
+    std::atomic<std::uint64_t> nextPingNonce{1};
+    std::atomic<double> serverRttMs{-1.0};
+    std::atomic<double> outboundLoss{};
+    std::atomic<double> outboundRttMs{-1.0};
+    std::atomic<std::uint64_t> bytesSent{};
+    std::atomic<std::uint64_t> bytesReceived{};
+    std::atomic<std::uint64_t> nacksSent{};
+    std::atomic<std::uint64_t> retransmits{};
+
     ~Impl() { Stop(); }
+
+    [[nodiscard]] bool TcpMediaActive() const {
+        return forceTcpMedia.load() || useTcpMedia.load();
+    }
 
     void EmitState(const ConnectionState value, const std::uint32_t attempt = 0) {
         state.store(value);
@@ -94,6 +180,13 @@ struct NetworkClient::Impl {
         event.type = NetworkEvent::Type::Error;
         event.requestId = requestId;
         event.text = text;
+        events.Push(std::move(event));
+    }
+
+    void EmitTransport() {
+        NetworkEvent event;
+        event.type = NetworkEvent::Type::TransportChanged;
+        event.text = TcpMediaActive() ? "tcp" : "udp";
         events.Push(std::move(event));
     }
 
@@ -140,9 +233,26 @@ struct NetworkClient::Impl {
     bool SendUdp(const std::vector<std::uint8_t>& bytes) {
         if (bytes.empty()) return false;
         std::lock_guard lock(socketMutex);
-        if (udpSocket == INVALID_SOCKET) return false;
+        if (udpSocket == INVALID_SOCKET || serverAddressLength == 0) return false;
         return sendto(udpSocket, reinterpret_cast<const char*>(bytes.data()), static_cast<int>(bytes.size()), 0,
-                      reinterpret_cast<const sockaddr*>(&serverAddress), sizeof(serverAddress)) == static_cast<int>(bytes.size());
+                      reinterpret_cast<const sockaddr*>(&serverAddress), serverAddressLength) == static_cast<int>(bytes.size());
+    }
+
+    // Sends a fully framed media datagram either as UDP or inside the TCP media
+    // tunnel. The tunnel is a control message so it reuses the length-prefixed
+    // framing and the authenticated control connection.
+    bool SendMediaPacket(const std::vector<std::uint8_t>& bytes) {
+        if (bytes.empty()) return false;
+        if (TcpMediaActive()) {
+            ControlMessage message{ControlType::TcpMedia, 0, bytes, negotiatedVersion.load()};
+            const auto framed = protocol::EncodeControl(message);
+            if (framed.empty()) return false;
+            if (!SendTcp(framed)) return false;
+        } else {
+            if (!SendUdp(bytes)) return false;
+        }
+        bytesSent.fetch_add(bytes.size());
+        return true;
     }
 
     bool SendControlInternal(const ControlType type, const std::span<const std::uint8_t> payload) {
@@ -152,67 +262,43 @@ struct NetworkClient::Impl {
         return SendTcp(protocol::EncodeControl(message));
     }
 
+    bool SendControlWorker(const ControlType type, const std::span<const std::uint8_t> payload) {
+        return SendControlInternal(type, payload);
+    }
+
     // Sends an empty media datagram so NAT devices keep the UDP mapping open
-    // and the server keeps learning this client's real UDP endpoint.
+    // and the server keeps learning this client's real UDP endpoint. The
+    // server echoes it back; a missing echo is the signal to use TCP media.
     bool SendKeepaliveInternal() {
         if (!running.load()) return false;
         const auto ownId = sessionId.load();
         if (ownId == 0) return false;
-        const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
+        const auto now = NowMilliseconds();
         const protocol::MediaHeader header{MediaType::Keepalive, ownId, 0, now, 0};
         const auto bytes = protocol::EncodeMediaHeader(header);
         return !bytes.empty() && SendUdp(bytes);
     }
 
-    bool CreateSockets() {
-        sockaddr_in server{};
-        if (!ResolveServer(config.host, config.port, server)) {
-            if (!config.autoReconnect) EmitError("Could not resolve server address");
-            return false;
-        }
-
-        const SOCKET udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (udp == INVALID_SOCKET) {
-            if (!config.autoReconnect) EmitError(SocketErrorText("socket(UDP)"));
-            return false;
-        }
-        sockaddr_in local{};
-        local.sin_family = AF_INET;
-        local.sin_addr.s_addr = htonl(INADDR_ANY);
-        int localSize = sizeof(local);
-        if (bind(udp, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR ||
-            getsockname(udp, reinterpret_cast<sockaddr*>(&local), &localSize) == SOCKET_ERROR) {
-            if (!config.autoReconnect) EmitError(SocketErrorText("bind(UDP)"));
-            closesocket(udp);
-            return false;
-        }
-        const auto udpPort = ntohs(local.sin_port);
-        int udpBuffer = kUdpSocketBufferBytes;
-        setsockopt(udp, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&udpBuffer), sizeof(udpBuffer));
-        setsockopt(udp, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&udpBuffer), sizeof(udpBuffer));
-
-        const SOCKET tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bool ConnectCandidate(const sockaddr_storage& address, std::string& error) {
+        const SOCKET tcp = socket(address.ss_family, SOCK_STREAM, IPPROTO_TCP);
         if (tcp == INVALID_SOCKET) {
-            if (!config.autoReconnect) EmitError(SocketErrorText("socket(TCP)"));
-            closesocket(udp);
+            error = SocketErrorText("socket(TCP)");
             return false;
         }
         u_long nonBlocking = 1;
         if (ioctlsocket(tcp, FIONBIO, &nonBlocking) == SOCKET_ERROR) {
-            if (!config.autoReconnect) EmitError(SocketErrorText("ioctlsocket"));
-            closesocket(udp);
+            error = SocketErrorText("ioctlsocket");
             closesocket(tcp);
             return false;
         }
         int noDelay = 1;
         setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
 
-        bool connected = connect(tcp, reinterpret_cast<sockaddr*>(&server), sizeof(server)) != SOCKET_ERROR;
+        bool connected = connect(tcp, reinterpret_cast<const sockaddr*>(&address), AddressLength(address)) != SOCKET_ERROR;
         if (!connected) {
-            if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                if (!config.autoReconnect) EmitError(SocketErrorText("connect"));
-                closesocket(udp);
+            const int connectError = WSAGetLastError();
+            if (connectError != WSAEWOULDBLOCK && connectError != WSAEINPROGRESS) {
+                error = SocketErrorText("connect");
                 closesocket(tcp);
                 return false;
             }
@@ -225,26 +311,86 @@ struct NetworkClient::Impl {
             timeval timeout{kConnectTimeoutSeconds, 0};
             const int selected = select(0, nullptr, &writable, &failed, &timeout);
             if (selected <= 0 || FD_ISSET(tcp, &failed)) {
-                if (!config.autoReconnect) EmitError("Timed out while connecting to the server");
-                closesocket(udp);
+                error = "Timed out while connecting to the server";
                 closesocket(tcp);
                 return false;
             }
-            int error = 0;
-            int errorSize = sizeof(error);
-            if (getsockopt(tcp, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &errorSize) == SOCKET_ERROR || error != 0) {
-                if (!config.autoReconnect) EmitError("Could not connect to the server");
-                closesocket(udp);
+            int socketError = 0;
+            int errorSize = sizeof(socketError);
+            if (getsockopt(tcp, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&socketError), &errorSize) == SOCKET_ERROR ||
+                socketError != 0) {
+                error = "Could not connect to the server";
                 closesocket(tcp);
                 return false;
             }
         }
 
-        {
-            std::lock_guard lock(socketMutex);
-            serverAddress = server;
-            tcpSocket = tcp;
-            udpSocket = udp;
+        std::lock_guard lock(socketMutex);
+        tcpSocket = tcp;
+        serverAddress = address;
+        serverAddressLength = AddressLength(address);
+        return true;
+    }
+
+    bool BindUdp(const int family, std::uint16_t& localPort) {
+        const SOCKET udp = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+        if (udp == INVALID_SOCKET) return false;
+        sockaddr_storage local{};
+        if (family == AF_INET6) {
+            auto* address = reinterpret_cast<sockaddr_in6*>(&local);
+            address->sin6_family = AF_INET6;
+            address->sin6_addr = in6addr_any;
+        } else {
+            auto* address = reinterpret_cast<sockaddr_in*>(&local);
+            address->sin_family = AF_INET;
+            address->sin_addr.s_addr = htonl(INADDR_ANY);
+        }
+        const int length = family == AF_INET6 ? static_cast<int>(sizeof(sockaddr_in6)) : static_cast<int>(sizeof(sockaddr_in));
+        if (bind(udp, reinterpret_cast<const sockaddr*>(&local), length) == SOCKET_ERROR) {
+            closesocket(udp);
+            return false;
+        }
+        int udpBuffer = kUdpSocketBufferBytes;
+        setsockopt(udp, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&udpBuffer), sizeof(udpBuffer));
+        setsockopt(udp, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&udpBuffer), sizeof(udpBuffer));
+
+        int size = length;
+        if (getsockname(udp, reinterpret_cast<sockaddr*>(&local), &size) == SOCKET_ERROR) {
+            closesocket(udp);
+            return false;
+        }
+        localPort = family == AF_INET6 ? ntohs(reinterpret_cast<sockaddr_in6*>(&local)->sin6_port)
+                                       : ntohs(reinterpret_cast<sockaddr_in*>(&local)->sin_port);
+        std::lock_guard lock(socketMutex);
+        udpSocket = udp;
+        return true;
+    }
+
+    bool CreateSockets() {
+        std::vector<sockaddr_storage> addresses;
+        if (!ResolveServer(config.host, config.port, addresses)) {
+            if (!config.autoReconnect) EmitError("Could not resolve server address");
+            return false;
+        }
+
+        bool connected = false;
+        std::string lastError;
+        for (const auto& address : addresses) {
+            if (ConnectCandidate(address, lastError)) {
+                connected = true;
+                break;
+            }
+        }
+        if (!connected) {
+            if (!config.autoReconnect) EmitError(lastError);
+            return false;
+        }
+
+        std::uint16_t udpPort{};
+        if (!BindUdp(serverAddress.ss_family, udpPort)) {
+            CloseSockets();
+            if (!config.autoReconnect) EmitError(SocketErrorText("bind(UDP)"));
+            return false;
         }
 
         protocol::Writer hello;
@@ -259,6 +405,7 @@ struct NetworkClient::Impl {
             if (!config.autoReconnect) EmitError("Token is invalid");
             return false;
         }
+        hello.U32(protocol::kClientCapabilities);
         if (!SendControlInternal(ControlType::Hello, hello.Data())) {
             CloseSockets();
             if (!config.autoReconnect) EmitError("Could not send Hello");
@@ -276,6 +423,16 @@ struct NetworkClient::Impl {
             EmitError("Malformed HelloAccepted message", message.requestId);
             return;
         }
+        std::uint32_t capabilities{};
+        std::uint16_t serverVersion = message.version;
+        if (reader.Remaining() >= 6) {
+            if (!reader.U32(capabilities) || !reader.U16(serverVersion)) {
+                EmitError("Malformed HelloAccepted capabilities", message.requestId);
+                return;
+            }
+        }
+        negotiatedVersion.store(serverVersion >= protocol::kMinProtocolVersion ? serverVersion : message.version);
+        serverCapabilities.store(capabilities);
         sessionId.store(event.sessionId);
         events.Push(std::move(event));
     }
@@ -333,6 +490,23 @@ struct NetworkClient::Impl {
             user.sharing = sharing != 0;
             event.users.push_back(std::move(user));
         }
+
+        const auto ownId = sessionId.load();
+        std::lock_guard lock(peersMutex);
+        std::unordered_map<std::uint32_t, PeerState> updated;
+        for (const auto& user : event.users) {
+            if (user.id == ownId || user.id == 0) continue;
+            auto it = peers.find(user.id);
+            updated.emplace(user.id, it == peers.end() ? PeerState{} : std::move(it->second));
+        }
+        peers = std::move(updated);
+        for (auto it = pendingNack.begin(); it != pendingNack.end();) {
+            if (peers.find(it->first) == peers.end()) it = pendingNack.erase(it);
+            else ++it;
+        }
+        pendingKeyframe.erase(std::remove_if(pendingKeyframe.begin(), pendingKeyframe.end(),
+                                             [this](const std::uint32_t id) { return peers.find(id) == peers.end(); }),
+                              pendingKeyframe.end());
         events.Push(std::move(event));
     }
 
@@ -366,13 +540,113 @@ struct NetworkClient::Impl {
         NetworkEvent event;
         event.type = NetworkEvent::Type::Typing;
         event.requestId = message.requestId;
-        // A malformed typing tick is dropped without an error: it is cosmetic
-        // and would only add noise to the log.
         if (!reader.U32(event.sessionId) || !reader.String(event.senderName, 32) ||
             reader.Remaining() != 0) {
             return;
         }
         events.Push(std::move(event));
+    }
+
+    void HandlePing(const ControlMessage& message) {
+        protocol::Reader reader(message.payload);
+        std::uint32_t proberId{};
+        std::uint64_t nonce{};
+        if (!reader.U32(proberId) || !reader.U64(nonce) || reader.Remaining() != 0) return;
+        protocol::Writer pong;
+        pong.U32(proberId);
+        pong.U64(nonce);
+        SendControlInternal(ControlType::Pong, pong.Data());
+    }
+
+    void HandlePong(const ControlMessage& message) {
+        protocol::Reader reader(message.payload);
+        std::uint32_t responderId{};
+        std::uint64_t nonce{};
+        if (!reader.U32(responderId) || !reader.U64(nonce) || reader.Remaining() != 0) return;
+
+        std::uint64_t sentMs{};
+        {
+            std::lock_guard lock(pingMutex);
+            const auto it = pendingPings.find(nonce);
+            if (it == pendingPings.end()) return;
+            sentMs = it->second.sentMs;
+            pendingPings.erase(it);
+        }
+        const double rtt = static_cast<double>(NowMilliseconds() - sentMs);
+        if (responderId == 0) {
+            serverRttMs.store(rtt);
+            return;
+        }
+        std::lock_guard lock(peersMutex);
+        const auto it = peers.find(responderId);
+        if (it != peers.end()) it->second.rttMs = rtt;
+    }
+
+    void HandleReceiverReport(const ControlMessage& message) {
+        protocol::Reader reader(message.payload);
+        std::uint32_t reporterId{};
+        std::uint8_t stream{};
+        std::uint32_t highest{}, received{}, lost{};
+        std::uint16_t jitterMs{}, rttMs{};
+        std::uint32_t bitrateBps{};
+        if (!reader.U32(reporterId) || !reader.U8(stream) || !reader.U32(highest) || !reader.U32(received) ||
+            !reader.U32(lost) || !reader.U16(jitterMs) || !reader.U16(rttMs) || !reader.U32(bitrateBps) ||
+            reader.Remaining() != 0) {
+            return;
+        }
+        (void)reporterId;
+        (void)stream;
+        (void)highest;
+        (void)bitrateBps;
+        const auto total = static_cast<std::uint64_t>(received) + lost;
+        const double loss = total == 0 ? 0.0 : static_cast<double>(lost) / static_cast<double>(total);
+        // Several viewers may report; keep the worst recent value and let it
+        // decay so a single old report cannot pin the bitrate down forever.
+        const double previous = outboundLoss.load();
+        outboundLoss.store((std::max)(loss, previous * 0.7));
+        outboundRttMs.store(static_cast<double>(rttMs));
+    }
+
+    void HandleNack(const ControlMessage& message) {
+        protocol::Reader reader(message.payload);
+        std::uint32_t reporterId{};
+        std::uint8_t stream{};
+        std::uint8_t count{};
+        if (!reader.U32(reporterId) || !reader.U8(stream) || !reader.U8(count) || count == 0 ||
+            count > kMaxNackPerMessage) {
+            return;
+        }
+        std::vector<std::uint32_t> sequences(count);
+        for (auto& sequence : sequences) {
+            if (!reader.U32(sequence)) return;
+        }
+        if (reader.Remaining() != 0) return;
+        (void)reporterId;
+        if (stream != static_cast<std::uint8_t>(MediaType::Video)) return;
+
+        std::vector<std::vector<std::uint8_t>> copies;
+        {
+            std::lock_guard lock(txMutex);
+            for (const auto sequence : sequences) {
+                const auto it = std::find_if(txVideoBuffer.begin(), txVideoBuffer.end(),
+                                             [sequence](const TxPacket& packet) { return packet.sequence == sequence; });
+                if (it != txVideoBuffer.end()) copies.push_back(it->bytes);
+            }
+        }
+        for (const auto& copy : copies) {
+            if (SendMediaPacket(copy)) retransmits.fetch_add(1);
+        }
+    }
+
+    void HandleTcpMedia(const ControlMessage& message) {
+        if (message.payload.size() < protocol::kMediaHeaderSize ||
+            message.payload.size() > protocol::kMaxMediaDatagram) {
+            return;
+        }
+        const auto header = protocol::DecodeMediaHeader(message.payload);
+        if (!header || header->type == MediaType::Keepalive) return;
+        DispatchMedia(*header, std::span<const std::uint8_t>(message.payload).subspan(protocol::kMediaHeaderSize),
+                      NowMilliseconds());
     }
 
     void HandleControl(const ControlMessage& message) {
@@ -384,8 +658,81 @@ struct NetworkClient::Impl {
         case ControlType::RequestKeyframe: HandleKeyframeRequest(message); break;
         case ControlType::ChatMessage: HandleChatMessage(message); break;
         case ControlType::Typing: HandleTyping(message); break;
+        case ControlType::Ping: HandlePing(message); break;
+        case ControlType::Pong: HandlePong(message); break;
+        case ControlType::ReceiverReport: HandleReceiverReport(message); break;
+        case ControlType::Nack: HandleNack(message); break;
+        case ControlType::TcpMedia: HandleTcpMedia(message); break;
         default: break;
         }
+    }
+
+    void UpdateReceiveStats(const protocol::MediaHeader& header, const std::size_t payloadBytes,
+                            const std::uint64_t arrivalMs) {
+        const auto ownId = sessionId.load();
+        if (header.sessionId == 0 || header.sessionId == ownId) return;
+
+        std::lock_guard lock(peersMutex);
+        auto& peer = peers[header.sessionId];
+        if (header.type == MediaType::Video) {
+            peer.hasVideo = true;
+            if (peer.hasVideoSequence) {
+                const auto diff = static_cast<std::int32_t>(header.sequence - peer.lastVideoSequence);
+                if (diff > 1 && diff <= 128) {
+                    auto& missing = pendingNack[header.sessionId];
+                    for (std::int32_t offset = 1; offset < diff; ++offset) {
+                        missing.push_back(peer.lastVideoSequence + static_cast<std::uint32_t>(offset));
+                    }
+                    if (missing.size() > kMaxNackPerPeer) {
+                        missing.erase(missing.begin(), missing.begin() + static_cast<std::ptrdiff_t>(missing.size() - kMaxNackPerPeer));
+                    }
+                    // Too much loss for NACK to repair cheaply: request a fresh
+                    // intra frame so the picture recovers instead of smearing.
+                    if (static_cast<std::size_t>(diff - 1) >= kSmartKeyframeThreshold &&
+                        arrivalMs - peer.lastKeyframeRequestMs >= kKeyframeRequestCooldownMs) {
+                        peer.lastKeyframeRequestMs = arrivalMs;
+                        pendingKeyframe.push_back(header.sessionId);
+                    }
+                }
+                if (diff > 0) peer.lastVideoSequence = header.sequence;
+            } else {
+                peer.hasVideoSequence = true;
+                peer.lastVideoSequence = header.sequence;
+            }
+            peer.video.OnPacket(header.sequence, header.timestamp, arrivalMs, payloadBytes);
+        } else {
+            peer.hasAudio = true;
+            peer.audio.OnPacket(header.sequence, header.timestamp, arrivalMs, payloadBytes);
+        }
+    }
+
+    void DispatchMedia(const protocol::MediaHeader& header, const std::span<const std::uint8_t> payload,
+                       const std::uint64_t arrivalMs) {
+        if (header.type == MediaType::Keepalive) {
+            udpVerified.store(true);
+            lastUdpEchoMs.store(arrivalMs);
+            return;
+        }
+        bytesReceived.fetch_add(payload.size());
+        UpdateReceiveStats(header, payload.size(), arrivalMs);
+
+        MediaPacket packet;
+        packet.type = header.type;
+        packet.sessionId = header.sessionId;
+        packet.sequence = header.sequence;
+        packet.timestamp = header.timestamp;
+        packet.flags = header.flags;
+        packet.frameId = header.frameId;
+        packet.fragmentIndex = header.fragmentIndex;
+        packet.fragmentCount = header.fragmentCount;
+        packet.payload.assign(payload.begin(), payload.end());
+
+        MediaSink sink;
+        {
+            std::lock_guard lock(sinkMutex);
+            sink = packet.type == MediaType::Audio ? audioSink : videoSink;
+        }
+        if (sink) sink(packet);
     }
 
     void HandleMedia(const SOCKET udp) {
@@ -397,13 +744,11 @@ struct NetworkClient::Impl {
             timeval timeout{0, 0};
             if (select(0, &readable, nullptr, nullptr, &timeout) <= 0) return;
 
-            sockaddr_in sender{};
+            sockaddr_storage sender{};
             int senderSize = sizeof(sender);
             const int received = recvfrom(udp, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0,
                                           reinterpret_cast<sockaddr*>(&sender), &senderSize);
             if (received == SOCKET_ERROR) {
-                // Oversized datagrams are dropped by Winsock; skip this one but
-                // keep draining the socket so the next packets are not lost.
                 if (WSAGetLastError() == WSAEMSGSIZE) continue;
                 return;
             }
@@ -411,29 +756,179 @@ struct NetworkClient::Impl {
             const auto header = protocol::DecodeMediaHeader(
                 std::span<const std::uint8_t>(buffer.data(), static_cast<std::size_t>(received)));
             if (!header) continue;
-            if (header->type == protocol::MediaType::Keepalive) continue;
-            const auto ownId = sessionId.load();
-            if (ownId != 0 && header->sessionId == ownId) continue;
+            DispatchMedia(*header,
+                          std::span<const std::uint8_t>(buffer.data() + protocol::kMediaHeaderSize,
+                                                        static_cast<std::size_t>(received) - protocol::kMediaHeaderSize),
+                          NowMilliseconds());
+        }
+    }
 
-            MediaPacket packet;
-            packet.type = header->type;
-            packet.sessionId = header->sessionId;
-            packet.sequence = header->sequence;
-            packet.timestamp = header->timestamp;
-            packet.flags = header->flags;
-            packet.frameId = header->frameId;
-            packet.fragmentIndex = header->fragmentIndex;
-            packet.fragmentCount = header->fragmentCount;
-            packet.payload.assign(
-                buffer.begin() + static_cast<std::ptrdiff_t>(protocol::kMediaHeaderSize),
-                buffer.begin() + static_cast<std::ptrdiff_t>(received));
+    void StoreTxVideoPacket(const std::uint32_t sequence, const std::vector<std::uint8_t>& bytes) {
+        const auto now = NowMilliseconds();
+        std::lock_guard lock(txMutex);
+        txVideoBuffer.push_back({sequence, now, bytes});
+        while (!txVideoBuffer.empty() &&
+               (txVideoBuffer.size() > kMaxTxVideoPackets || now - txVideoBuffer.front().storedMs > kTxVideoWindowMs)) {
+            txVideoBuffer.pop_front();
+        }
+    }
 
-            MediaSink sink;
-            {
-                std::lock_guard lock(sinkMutex);
-                sink = packet.type == MediaType::Audio ? audioSink : videoSink;
+    void FlushNacks() {
+        if (negotiatedVersion.load() < 5 || TcpMediaActive()) return;
+        std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> batches;
+        {
+            std::lock_guard lock(peersMutex);
+            for (auto& [target, sequences] : pendingNack) {
+                if (sequences.empty()) continue;
+                batches.emplace_back(target, std::move(sequences));
+                sequences.clear();
             }
-            if (sink) sink(packet);
+        }
+        for (auto& [target, sequences] : batches) {
+            std::size_t offset = 0;
+            while (offset < sequences.size()) {
+                const auto count = (std::min)(kMaxNackPerMessage, sequences.size() - offset);
+                protocol::Writer writer;
+                writer.U32(target);
+                writer.U8(static_cast<std::uint8_t>(MediaType::Video));
+                writer.U8(static_cast<std::uint8_t>(count));
+                for (std::size_t i = 0; i < count; ++i) writer.U32(sequences[offset + i]);
+                if (SendControlWorker(ControlType::Nack, writer.Data())) nacksSent.fetch_add(1);
+                offset += count;
+            }
+        }
+    }
+
+    void FlushKeyframeRequests() {
+        std::vector<std::uint32_t> targets;
+        {
+            std::lock_guard lock(peersMutex);
+            targets.swap(pendingKeyframe);
+        }
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        for (const auto target : targets) {
+            protocol::Writer writer;
+            writer.U32(target);
+            SendControlWorker(ControlType::RequestKeyframe, writer.Data());
+        }
+    }
+
+    struct PendingReport {
+        std::uint32_t target{};
+        std::uint8_t stream{};
+        std::uint32_t highest{};
+        std::uint32_t received{};
+        std::uint32_t lost{};
+        std::uint16_t jitterMs{};
+        std::uint16_t rttMs{};
+        std::uint32_t bitrateBps{};
+    };
+
+    void SendReceiverReports(const std::uint64_t nowMs) {
+        if (negotiatedVersion.load() < 5 || (serverCapabilities.load() & protocol::kCapabilityStats) == 0) return;
+        std::vector<PendingReport> reports;
+        {
+            std::lock_guard lock(peersMutex);
+            for (auto& [id, peer] : peers) {
+                if (peer.video.Started()) {
+                    const auto sample = peer.video.Sample(nowMs);
+                    peer.lossFraction = sample.lossFraction;
+                    peer.jitterMs = sample.jitterMs;
+                    peer.bitrateBps = sample.bitrateBps;
+                    peer.hasVideo = true;
+                    reports.push_back({id, static_cast<std::uint8_t>(MediaType::Video), sample.highestSequence,
+                                       static_cast<std::uint32_t>((std::min)(sample.received, static_cast<std::uint64_t>(UINT32_MAX))),
+                                       static_cast<std::uint32_t>((std::min)(sample.lost, static_cast<std::uint64_t>(UINT32_MAX))),
+                                       static_cast<std::uint16_t>((std::min)(sample.jitterMs, 60000.0)),
+                                       static_cast<std::uint16_t>((std::max)(0.0, (std::min)(peer.rttMs, 60000.0))),
+                                       static_cast<std::uint32_t>((std::min)(sample.bitrateBps, 4.0e9))});
+                }
+                if (peer.audio.Started()) {
+                    const auto sample = peer.audio.Sample(nowMs);
+                    if (!peer.hasVideo) {
+                        peer.lossFraction = sample.lossFraction;
+                        peer.jitterMs = sample.jitterMs;
+                        peer.bitrateBps = sample.bitrateBps;
+                    }
+                    peer.hasAudio = true;
+                    reports.push_back({id, static_cast<std::uint8_t>(MediaType::Audio), sample.highestSequence,
+                                       static_cast<std::uint32_t>((std::min)(sample.received, static_cast<std::uint64_t>(UINT32_MAX))),
+                                       static_cast<std::uint32_t>((std::min)(sample.lost, static_cast<std::uint64_t>(UINT32_MAX))),
+                                       static_cast<std::uint16_t>((std::min)(sample.jitterMs, 60000.0)),
+                                       static_cast<std::uint16_t>((std::max)(0.0, (std::min)(peer.rttMs, 60000.0))),
+                                       static_cast<std::uint32_t>((std::min)(sample.bitrateBps, 4.0e9))});
+                }
+            }
+        }
+        for (const auto& report : reports) {
+            protocol::Writer writer;
+            writer.U32(report.target);
+            writer.U8(report.stream);
+            writer.U32(report.highest);
+            writer.U32(report.received);
+            writer.U32(report.lost);
+            writer.U16(report.jitterMs);
+            writer.U16(report.rttMs);
+            writer.U32(report.bitrateBps);
+            SendControlWorker(ControlType::ReceiverReport, writer.Data());
+        }
+    }
+
+    void SendPings() {
+        if (sessionId.load() == 0 || negotiatedVersion.load() < 5) return;
+        std::vector<std::uint32_t> targets;
+        targets.push_back(0); // server RTT
+        {
+            std::lock_guard lock(peersMutex);
+            for (const auto& [id, peer] : peers) {
+                (void)peer;
+                targets.push_back(id);
+            }
+        }
+        const auto now = NowMilliseconds();
+        {
+            std::lock_guard lock(pingMutex);
+            for (auto it = pendingPings.begin(); it != pendingPings.end();) {
+                if (now - it->second.sentMs > 10000) it = pendingPings.erase(it);
+                else ++it;
+            }
+        }
+        for (const auto target : targets) {
+            const auto nonce = nextPingNonce.fetch_add(1);
+            {
+                std::lock_guard lock(pingMutex);
+                pendingPings[nonce] = PingEntry{target, now};
+            }
+            protocol::Writer writer;
+            writer.U32(target);
+            writer.U64(nonce);
+            SendControlWorker(ControlType::Ping, writer.Data());
+        }
+    }
+
+    void EvaluateTransport(const std::uint64_t connectedSinceMs) {
+        if (forceTcpMedia.load()) return;
+        const auto now = NowMilliseconds();
+        const auto negotiated = negotiatedVersion.load();
+        const auto capabilities = serverCapabilities.load();
+        if (negotiated < 5 || (capabilities & protocol::kCapabilityTcpMedia) == 0) return;
+
+        const auto lastEcho = lastUdpEchoMs.load();
+        if (!useTcpMedia.load()) {
+            if (lastEcho == 0) {
+                if (now - connectedSinceMs >= static_cast<std::uint64_t>(kUdpProbeTimeout.count())) {
+                    useTcpMedia.store(true);
+                    EmitTransport();
+                }
+            } else if (now - lastEcho >= static_cast<std::uint64_t>(kUdpEchoTimeout.count())) {
+                useTcpMedia.store(true);
+                EmitTransport();
+            }
+        } else if (lastEcho != 0 && now - lastEcho < 2000) {
+            // UDP recovered: prefer it again.
+            useTcpMedia.store(false);
+            EmitTransport();
         }
     }
 
@@ -441,10 +936,11 @@ struct NetworkClient::Impl {
     // diagnostic); stopping is handled without an error.
     bool ReceiveLoop() {
         std::vector<std::uint8_t> stream;
-        // Send the first keepalive as soon as the session exists so the NAT
-        // mapping and the server's UDP endpoint are established even when the
-        // microphone is muted and no audio is flowing.
+        const auto connectedSince = NowMilliseconds();
         auto nextKeepalive = std::chrono::steady_clock::now();
+        auto nextReports = std::chrono::steady_clock::now() + kReportInterval;
+        auto nextPings = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        auto nextNack = std::chrono::steady_clock::now();
         while (!stopping.load()) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= nextKeepalive) {
@@ -452,6 +948,21 @@ struct NetworkClient::Impl {
                     ? now + kKeepaliveInterval
                     : now + std::chrono::milliseconds(500);
             }
+            if (now >= nextReports) {
+                SendReceiverReports(NowMilliseconds());
+                nextReports = now + kReportInterval;
+            }
+            if (now >= nextPings) {
+                SendPings();
+                nextPings = now + kPingInterval;
+            }
+            if (now >= nextNack) {
+                FlushNacks();
+                FlushKeyframeRequests();
+                nextNack = now + kNackInterval;
+            }
+            EvaluateTransport(connectedSince);
+
             SOCKET tcp = INVALID_SOCKET;
             SOCKET udp = INVALID_SOCKET;
             {
@@ -482,6 +993,32 @@ struct NetworkClient::Impl {
         return false;
     }
 
+    void ResetSessionState() {
+        sessionId.store(0);
+        negotiatedVersion.store(protocol::kProtocolVersion);
+        serverCapabilities.store(0);
+        useTcpMedia.store(false);
+        udpVerified.store(false);
+        lastUdpEchoMs.store(0);
+        serverRttMs.store(-1.0);
+        outboundLoss.store(0.0);
+        outboundRttMs.store(-1.0);
+        {
+            std::lock_guard lock(peersMutex);
+            peers.clear();
+            pendingNack.clear();
+            pendingKeyframe.clear();
+        }
+        {
+            std::lock_guard lock(txMutex);
+            txVideoBuffer.clear();
+        }
+        {
+            std::lock_guard lock(pingMutex);
+            pendingPings.clear();
+        }
+    }
+
     void Run() {
         ReconnectPolicy policy(kInitialBackoffMs, kMaxBackoffMs);
         while (!stopping.load()) {
@@ -490,8 +1027,6 @@ struct NetworkClient::Impl {
                     EmitState(ConnectionState::Disconnected);
                     break;
                 }
-                // Advance first so the event carries the attempt it is about to
-                // make ("Reconectando… (2)") instead of the previous one.
                 const int delay = policy.NextDelayMs();
                 EmitState(ConnectionState::Reconnecting, static_cast<std::uint32_t>(policy.attempts()));
                 SleepWhileRunning(delay);
@@ -501,7 +1036,7 @@ struct NetworkClient::Impl {
             EmitState(ConnectionState::Connected);
             const bool disconnectedUnexpectedly = ReceiveLoop();
             CloseSockets();
-            sessionId.store(0);
+            ResetSessionState();
             if (stopping.load()) break;
             if (disconnectedUnexpectedly) EmitError("Connection to the server was lost");
             if (!config.autoReconnect) {
@@ -513,6 +1048,7 @@ struct NetworkClient::Impl {
             SleepWhileRunning(delay);
         }
         CloseSockets();
+        ResetSessionState();
         running.store(false);
     }
 
@@ -546,8 +1082,9 @@ struct NetworkClient::Impl {
         }
         wsaStarted.store(true);
         config = cfg;
+        forceTcpMedia.store(cfg.forceTcpMedia);
         stopping.store(false);
-        sessionId.store(0);
+        ResetSessionState();
         nextRequestId.store(1);
         events.Clear();
         EmitState(ConnectionState::Connecting);
@@ -562,7 +1099,7 @@ struct NetworkClient::Impl {
         stopping.store(true);
         if (thread.joinable()) thread.join();
         CloseSockets();
-        sessionId.store(0);
+        ResetSessionState();
         stopping.store(false);
         if (wsaStarted.exchange(false)) WSACleanup();
         if (state.exchange(ConnectionState::Disconnected) != ConnectionState::Disconnected) {
@@ -595,7 +1132,7 @@ bool NetworkClient::SendAudio(const std::uint32_t sequence, const std::uint64_t 
     if (headerBytes.empty()) return false;
     std::vector<std::uint8_t> packet = headerBytes;
     packet.insert(packet.end(), payload.begin(), payload.end());
-    return impl_->SendUdp(packet);
+    return impl_->SendMediaPacket(packet);
 }
 
 bool NetworkClient::SendKeepalive() { return impl_->SendKeepaliveInternal(); }
@@ -613,7 +1150,8 @@ bool NetworkClient::SendVideo(const std::uint32_t sequence, const std::uint64_t 
     if (headerBytes.empty()) return false;
     std::vector<std::uint8_t> packet = headerBytes;
     packet.insert(packet.end(), payload.begin(), payload.end());
-    return impl_->SendUdp(packet);
+    impl_->StoreTxVideoPacket(sequence, packet);
+    return impl_->SendMediaPacket(packet);
 }
 
 bool NetworkClient::RequestKeyframe(const std::uint32_t targetSessionId) {
@@ -630,7 +1168,6 @@ bool NetworkClient::SendChat(const std::string_view text) {
 }
 
 bool NetworkClient::SendTyping() {
-    // Empty payload: the server already knows who is sending and where.
     return SendControl(ControlType::Typing, {});
 }
 
@@ -642,6 +1179,36 @@ void NetworkClient::SetAudioSink(MediaSink sink) {
 void NetworkClient::SetVideoSink(MediaSink sink) {
     std::lock_guard lock(impl_->sinkMutex);
     impl_->videoSink = std::move(sink);
+}
+
+void NetworkClient::SetForceTcpMedia(const bool force) {
+    const bool previous = impl_->TcpMediaActive();
+    impl_->forceTcpMedia.store(force);
+    if (force) impl_->useTcpMedia.store(false);
+    if (previous != impl_->TcpMediaActive()) impl_->EmitTransport();
+}
+
+bool NetworkClient::ForceTcpMedia() const noexcept { return impl_->forceTcpMedia.load(); }
+
+NetworkSummary NetworkClient::Snapshot() const {
+    NetworkSummary summary;
+    summary.running = impl_->running.load();
+    summary.udpVerified = impl_->udpVerified.load();
+    summary.tcpMedia = impl_->TcpMediaActive();
+    summary.protocolVersion = impl_->negotiatedVersion.load();
+    summary.serverRttMs = impl_->serverRttMs.load();
+    summary.outboundLoss = impl_->outboundLoss.load();
+    summary.bytesSent = impl_->bytesSent.load();
+    summary.bytesReceived = impl_->bytesReceived.load();
+    summary.nacksSent = impl_->nacksSent.load();
+    summary.retransmits = impl_->retransmits.load();
+    std::lock_guard lock(impl_->peersMutex);
+    summary.peers.reserve(impl_->peers.size());
+    for (const auto& [id, peer] : impl_->peers) {
+        summary.peers.push_back({id, peer.rttMs, peer.lossFraction, peer.jitterMs, peer.bitrateBps,
+                                 peer.hasVideo, peer.hasAudio});
+    }
+    return summary;
 }
 
 std::optional<NetworkEvent> NetworkClient::TryPopEvent() { return impl_->events.TryPop(); }
