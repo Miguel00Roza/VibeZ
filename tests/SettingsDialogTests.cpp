@@ -42,6 +42,7 @@ void TestWidgetsReflectTheSavedSettings() {
     saved.audio.noiseSuppression = false;
     saved.audio.automaticGain = false;
     saved.audio.voiceActivity = false;
+    saved.audio.voiceActivityThresholdDb = -33;
     saved.audio.noiseSuppressionLevel = -40;
     saved.identity.nickname = QStringLiteral("Miguel");
     saved.identity.host = QStringLiteral("192.168.0.10");
@@ -83,12 +84,13 @@ void TestWidgetsReflectTheSavedSettings() {
     auto* agc = Find<QCheckBox>(dialog, "automaticGain");
     auto* vad = Find<QCheckBox>(dialog, "voiceActivity");
     auto* noiseLevel = Find<QSlider>(dialog, "noiseLevelSlider");
+    auto* vadThreshold = Find<QSlider>(dialog, "vadThresholdSlider");
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
     auto* pushToTalkKey = Find<QKeySequenceEdit>(dialog, "pushToTalkKey");
     auto* reconnect = Find<QPushButton>(dialog, "reconnectButton");
     auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
     if (!gain || !master || !nickname || !port || !fps || !bitrate || !captureGpu || !shareAudio || !echo || !noise ||
-        !agc || !vad || !noiseLevel || !pushToTalk || !pushToTalkKey || !reconnect || !updateOnStartup) {
+        !agc || !vad || !noiseLevel || !vadThreshold || !pushToTalk || !pushToTalkKey || !reconnect || !updateOnStartup) {
         return;
     }
 
@@ -105,6 +107,8 @@ void TestWidgetsReflectTheSavedSettings() {
     CHECK(!agc->isChecked());
     CHECK(!vad->isChecked());
     CHECK(noiseLevel->value() == -40);
+    CHECK(vadThreshold->value() == -33);
+    CHECK(!vadThreshold->isEnabled()); // gate is off, so its threshold is inert
     CHECK(pushToTalk->isChecked());
     // The shortcut editor only makes sense while push-to-talk is on.
     CHECK(pushToTalkKey->isEnabled());
@@ -139,10 +143,11 @@ void TestAcceptCopiesTheWidgetsBack() {
     auto* agc = Find<QCheckBox>(dialog, "automaticGain");
     auto* vad = Find<QCheckBox>(dialog, "voiceActivity");
     auto* noiseLevel = Find<QSlider>(dialog, "noiseLevelSlider");
+    auto* vadThreshold = Find<QSlider>(dialog, "vadThresholdSlider");
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
     auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
     if (!gain || !master || !nickname || !host || !port || !fps || !quality || !width || !bitrate ||
-        !captureGpu || !shareAudio || !echo || !noise || !agc || !vad || !noiseLevel || !pushToTalk || !updateOnStartup) {
+        !captureGpu || !shareAudio || !echo || !noise || !agc || !vad || !noiseLevel || !vadThreshold || !pushToTalk || !updateOnStartup) {
         return;
     }
 
@@ -162,6 +167,7 @@ void TestAcceptCopiesTheWidgetsBack() {
     agc->setChecked(false);
     vad->setChecked(false);
     noiseLevel->setValue(-35);
+    vadThreshold->setValue(-20);
     pushToTalk->setChecked(true);
     updateOnStartup->setChecked(true);
 
@@ -186,6 +192,7 @@ void TestAcceptCopiesTheWidgetsBack() {
     CHECK(!saved.audio.automaticGain);
     CHECK(!saved.audio.voiceActivity);
     CHECK(saved.audio.noiseSuppressionLevel == -35);
+    CHECK(saved.audio.voiceActivityThresholdDb == -20);
     CHECK(saved.pushToTalk.enabled);
     CHECK(saved.pushToTalk.shortcut == QStringLiteral("Ctrl+Space"));
     CHECK(saved.updates.checkOnStartup);

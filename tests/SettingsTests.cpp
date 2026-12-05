@@ -31,6 +31,7 @@ void TestDefaultsWhenTheFileIsMissing() {
     CHECK(settings.audio.noiseSuppression);
     CHECK(settings.audio.automaticGain);
     CHECK(settings.audio.voiceActivity);
+    CHECK(settings.audio.voiceActivityThresholdDb == -45);
     CHECK(settings.audio.noiseSuppressionLevel == -25);
     CHECK(settings.identity.nickname == QStringLiteral("Convidado"));
     CHECK(settings.identity.host == QStringLiteral("127.0.0.1"));
@@ -66,6 +67,7 @@ void TestRoundTrip() {
     written.audio.noiseSuppression = false;
     written.audio.automaticGain = false;
     written.audio.voiceActivity = false;
+    written.audio.voiceActivityThresholdDb = -33;
     written.audio.noiseSuppressionLevel = -42;
     written.identity.nickname = QStringLiteral("Miguel");
     written.identity.host = QStringLiteral("192.168.0.10");
@@ -109,6 +111,7 @@ void TestRoundTrip() {
     CHECK(!loaded.audio.noiseSuppression);
     CHECK(!loaded.audio.automaticGain);
     CHECK(!loaded.audio.voiceActivity);
+    CHECK(loaded.audio.voiceActivityThresholdDb == -33);
     CHECK(loaded.audio.noiseSuppressionLevel == -42);
     CHECK(loaded.identity.nickname == QStringLiteral("Miguel"));
     CHECK(loaded.identity.host == QStringLiteral("192.168.0.10"));
@@ -151,6 +154,7 @@ void TestInvalidValuesFallBackToDefaults() {
     file.write("[audio]\n"
                "microphoneGain=9.5\n"
                "masterVolume=500\n"
+               "voiceActivityThresholdDb=-99\n"
                "noiseSuppressionLevel=-99\n"
                "[identity]\n"
                "nickname=abcdefghijklmnopqrstuvwxyz0123456789\n"
@@ -165,6 +169,7 @@ void TestInvalidValuesFallBackToDefaults() {
     const AppSettings loaded = AppSettings::LoadFrom(path);
     CHECK(loaded.audio.microphoneGain == 2.0F); // clamped, not rejected
     CHECK(loaded.audio.masterVolume == 100);
+    CHECK(loaded.audio.voiceActivityThresholdDb == -45); // out of range: fallback
     CHECK(loaded.audio.noiseSuppressionLevel == -25); // out of range: fallback
     // A nickname longer than the protocol limit is ignored, not truncated.
     CHECK(loaded.identity.nickname == QStringLiteral("Convidado"));

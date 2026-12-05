@@ -13,8 +13,10 @@ namespace vibez::audio {
 
 class VoiceEncoder {
 public:
-    // music enables the music tuning for the shared computer sound stream.
-    explicit VoiceEncoder(int bitrate = 24000, bool music = false);
+    // music enables the music tuning (application + signal) for the shared
+    // computer sound stream. dtx lets Opus skip encoding during digital silence;
+    // it is only useful for the microphone after the noise gate.
+    explicit VoiceEncoder(int bitrate = 32000, bool music = false, bool dtx = false);
     ~VoiceEncoder();
     VoiceEncoder(const VoiceEncoder&) = delete;
     VoiceEncoder& operator=(const VoiceEncoder&) = delete;

@@ -26,7 +26,7 @@ std::uint64_t NowMilliseconds() {
 
 constexpr auto kDecodeTick = std::chrono::milliseconds(10);
 constexpr std::uint64_t kPlayoutTimeoutMs = 600;
-constexpr int kSystemAudioBitrate = 64000;
+constexpr int kSystemAudioBitrate = 96000;
 } // namespace
 
 struct VoiceEngine::Impl {
@@ -250,7 +250,7 @@ bool VoiceEngine::Start(const AudioConfig& config, SendCallback send, std::strin
         impl_->send = std::move(send);
     }
     try {
-        impl_->micEncoder = std::make_unique<VoiceEncoder>(24000, false);
+        impl_->micEncoder = std::make_unique<VoiceEncoder>(32000, false, true);
         impl_->systemEncoder = std::make_unique<VoiceEncoder>(kSystemAudioBitrate, true);
     } catch (const std::exception& exception) {
         error = std::string("Opus encoder initialization failed: ") + exception.what();

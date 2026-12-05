@@ -15,6 +15,9 @@ struct AudioProcessingSettings {
     // Voice activity detection drives the noise gate that removes the hiss
     // between words. Turn it off to keep the microphone always open.
     bool voiceActivityDetection{true};
+    // Minimum level, in dBFS, for the gate to consider a frame as speech.
+    // Higher values are less sensitive (only louder voices open the gate).
+    int voiceActivityThresholdDb{-45};
     // Maximum attenuation applied by the denoiser, in dB (negative).
     int noiseSuppressionLevel{-25};
 };
@@ -35,8 +38,9 @@ public:
 
     void Configure(int sampleRate, int frameSamples, const AudioProcessingSettings& settings);
     void SetSettings(const AudioProcessingSettings& settings);
-    // Reference must be 48 kHz mono; a large block is fine, only the most recent
-    // frame is used for each Process() call.
+    // Reference must be 48 kHz mono; a large block is fine. The frame delayed by
+    // the playback buffer is used for each Process() call so the canceller sees
+    // what is actually audible in the room right now.
     void PushPlaybackReference(std::span<const std::int16_t> samples);
     // input.size() must match the configured frame size.
     void Process(std::span<const std::int16_t> input, std::span<std::int16_t> output);

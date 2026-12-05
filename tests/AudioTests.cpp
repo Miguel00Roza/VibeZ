@@ -24,6 +24,28 @@ int main() {
     const auto concealedVoice = decoder.Decode({});
     CHECK(concealedVoice.size() == static_cast<std::size_t>(kFrameSamples));
 
+    // The music tuning (used for shared computer sound) and the microphone DTX
+    // path must both produce packets the decoder accepts.
+    {
+        VoiceEncoder musicEncoder(96000, true, false);
+        VoiceEncoder dtxEncoder(32000, false, true);
+        VoiceDecoder musicDecoder;
+        std::vector<std::int16_t> tone(kFrameSamples);
+        for (std::size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = static_cast<std::int16_t>(9000.0 * std::sin(static_cast<double>(i) * 0.10));
+        }
+        const auto musicPacket = musicEncoder.Encode(tone);
+        CHECK(!musicPacket.empty());
+        CHECK(musicDecoder.Decode(musicPacket).size() == static_cast<std::size_t>(kFrameSamples));
+
+        const std::vector<std::int16_t> silence(kFrameSamples, 0);
+        for (int frame = 0; frame < 8; ++frame) {
+            const auto packet = dtxEncoder.Encode(silence);
+            CHECK(!packet.empty());
+            CHECK(musicDecoder.Decode(packet).size() == static_cast<std::size_t>(kFrameSamples));
+        }
+    }
+
     JitterBuffer jitter(4);
     const std::vector<std::uint8_t> firstPacket{1, 2};
     const std::vector<std::uint8_t> thirdPacket{5, 6};
@@ -182,6 +204,28 @@ int main() {
             CHECK(processed.size() == capture.size());
         }
         processor.Reset();
+    }
+
+    // The configurable gate threshold must be able to hold the gate closed even
+    // for a loud tone: -6 dBFS is nearly full scale, so a -7 dBFS tone is below
+    // it and the fade-out must take over.
+    {
+        AudioProcessingSettings processing;
+        processing.echoCancellation = false;
+        processing.noiseSuppression = false;
+        processing.automaticGain = false;
+        processing.voiceActivityDetection = true;
+        processing.voiceActivityThresholdDb = -6;
+        MicProcessor processor;
+        processor.Configure(kSampleRate, kFrameSamples, processing);
+        std::vector<std::int16_t> tone(kFrameSamples);
+        for (std::size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = static_cast<std::int16_t>(20000.0 * std::sin(static_cast<double>(i) * 0.07));
+        }
+        std::vector<std::int16_t> processed(kFrameSamples);
+        for (int frame = 0; frame < 40; ++frame) processor.Process(tone, processed);
+        CHECK(!processor.VoiceActive());
+        CHECK(RmsLevel(processed) < 0.01F);
     }
 
     return vibez::test::Finish("Audio tests");

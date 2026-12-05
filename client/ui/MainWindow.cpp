@@ -173,6 +173,7 @@ vibez::audio::AudioProcessingSettings ToAudioProcessing(const vibez::ui::AudioSe
     processing.noiseSuppression = audio.noiseSuppression;
     processing.automaticGain = audio.automaticGain;
     processing.voiceActivityDetection = audio.voiceActivity;
+    processing.voiceActivityThresholdDb = audio.voiceActivityThresholdDb;
     processing.noiseSuppressionLevel = audio.noiseSuppressionLevel;
     return processing;
 }

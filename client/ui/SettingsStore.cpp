@@ -58,6 +58,8 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
         ini.value(QStringLiteral("automaticGain"), true).toBool();
     settings.audio.voiceActivity =
         ini.value(QStringLiteral("voiceActivity"), true).toBool();
+    settings.audio.voiceActivityThresholdDb =
+        ClampInt(ini.value(QStringLiteral("voiceActivityThresholdDb"), -45).toInt(), -60, -6, -45);
     settings.audio.noiseSuppressionLevel =
         ClampInt(ini.value(QStringLiteral("noiseSuppressionLevel"), -25).toInt(), -60, -6, -25);
     ini.endGroup();
@@ -151,6 +153,7 @@ void AppSettings::SaveTo(const QString& path) const {
     ini.setValue(QStringLiteral("noiseSuppression"), audio.noiseSuppression);
     ini.setValue(QStringLiteral("automaticGain"), audio.automaticGain);
     ini.setValue(QStringLiteral("voiceActivity"), audio.voiceActivity);
+    ini.setValue(QStringLiteral("voiceActivityThresholdDb"), audio.voiceActivityThresholdDb);
     ini.setValue(QStringLiteral("noiseSuppressionLevel"), audio.noiseSuppressionLevel);
     ini.endGroup();
 

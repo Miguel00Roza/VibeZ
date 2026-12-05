@@ -11,13 +11,24 @@ void Check(const int result, const char* operation) {
 }
 }
 
-VoiceEncoder::VoiceEncoder(const int bitrate, const bool music) {
+VoiceEncoder::VoiceEncoder(const int bitrate, const bool music, const bool dtx) {
     int error{};
-    encoder_ = opus_encoder_create(kSampleRate, kChannels, OPUS_APPLICATION_VOIP, &error);
+    encoder_ = opus_encoder_create(kSampleRate, kChannels,
+                                   music ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP, &error);
     Check(error, "opus_encoder_create");
     Check(opus_encoder_ctl(encoder_, OPUS_SET_BITRATE(bitrate)), "OPUS_SET_BITRATE");
-    Check(opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(5)), "OPUS_SET_COMPLEXITY");
+    Check(opus_encoder_ctl(encoder_, OPUS_SET_COMPLEXITY(music ? 10 : 8)), "OPUS_SET_COMPLEXITY");
     Check(opus_encoder_ctl(encoder_, OPUS_SET_SIGNAL(music ? OPUS_SIGNAL_MUSIC : OPUS_SIGNAL_VOICE)), "OPUS_SET_SIGNAL");
+    Check(opus_encoder_ctl(encoder_, OPUS_SET_VBR(1)), "OPUS_SET_VBR");
+    Check(opus_encoder_ctl(encoder_, OPUS_SET_LSB_DEPTH(16)), "OPUS_SET_LSB_DEPTH");
+    Check(opus_encoder_ctl(encoder_, OPUS_SET_DTX(dtx ? 1 : 0)), "OPUS_SET_DTX");
+    if (!music) {
+        // In-band FEC carries a little of the previous frame so a lost packet is
+        // concealed with real audio instead of pure prediction; the loss hint
+        // makes Opus spend its budget where it protects speech the most.
+        Check(opus_encoder_ctl(encoder_, OPUS_SET_INBAND_FEC(1)), "OPUS_SET_INBAND_FEC");
+        Check(opus_encoder_ctl(encoder_, OPUS_SET_PACKET_LOSS_PERC(10)), "OPUS_SET_PACKET_LOSS_PERC");
+    }
 }
 VoiceEncoder::~VoiceEncoder() { if (encoder_) opus_encoder_destroy(encoder_); }
 

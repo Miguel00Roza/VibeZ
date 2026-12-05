@@ -68,6 +68,7 @@ private:
     void updateGainLabel(int value);
     void updateMasterLabel(int value);
     void updateNoiseLabel(int value);
+    void updateVadLabel(int value);
 
     AppSettings settings_;
     bool connected_{};
@@ -93,6 +94,8 @@ private:
     QLabel* noiseLevelLabel_{};
     QCheckBox* automaticGain_{};
     QCheckBox* voiceActivity_{};
+    QSlider* vadThresholdSlider_{};
+    QLabel* vadThresholdLabel_{};
 
     QLineEdit* nicknameEdit_{};
     QLineEdit* hostEdit_{};

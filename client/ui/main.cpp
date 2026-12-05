@@ -1,5 +1,6 @@
 #include "client/ui/MainWindow.hpp"
 
+#include "client/ui/AppPaths.hpp"
 #include "client/ui/Icons.hpp"
 #include "client/ui/Theme.hpp"
 #include "VibeZVersion.hpp"
@@ -7,9 +8,17 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QDateTime>
 #include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QIcon>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QStyleFactory>
+#include <QSysInfo>
+#include <QTextStream>
 #include <QTimer>
 
 #ifdef _WIN32
@@ -20,11 +29,73 @@
 #include <shobjidl.h>
 #endif
 
+namespace {
+
+QMutex g_logMutex;
+QString g_logPath;
+QtMessageHandler g_previousHandler{};
+int g_logMessages{};
+
+const char* LevelName(const QtMsgType type) {
+    switch (type) {
+    case QtDebugMsg: return "debug";
+    case QtInfoMsg: return "info";
+    case QtWarningMsg: return "warn";
+    case QtCriticalMsg: return "error";
+    case QtFatalMsg: return "fatal";
+    }
+    return "log";
+}
+
+void RotateLogLocked() {
+    if (g_logPath.isEmpty()) return;
+    // Bound the file to 2 MB and keep a single previous generation, enough for
+    // a support report without letting a chatty session fill the disk.
+    QFileInfo info(g_logPath);
+    if (!info.exists() || info.size() < 2 * 1024 * 1024) return;
+    const QString previous = g_logPath + QStringLiteral(".1");
+    QFile::remove(previous);
+    QFile::rename(g_logPath, previous);
+}
+
+void FileMessageHandler(const QtMsgType type, const QMessageLogContext& context, const QString& message) {
+    {
+        QMutexLocker lock(&g_logMutex);
+        if (!g_logPath.isEmpty()) {
+            if (++g_logMessages % 256 == 0) RotateLogLocked();
+            QFile file(g_logPath);
+            if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+                QTextStream out(&file);
+                out << QDateTime::currentDateTime().toString(Qt::ISODateWithMs) << " ["
+                    << LevelName(type) << "] " << message;
+                if (context.file != nullptr) out << " (" << context.file << ':' << context.line << ')';
+                out << '\n';
+            }
+        }
+    }
+    if (g_previousHandler != nullptr) g_previousHandler(type, context, message);
+}
+
+void InstallFileLogging() {
+    QDir().mkpath(vibez::ui::LogDirectory());
+    {
+        QMutexLocker lock(&g_logMutex);
+        g_logPath = vibez::ui::LogFilePath();
+        RotateLogLocked();
+    }
+    g_previousHandler = qInstallMessageHandler(FileMessageHandler);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("VibeZ"));
     QApplication::setApplicationVersion(QStringLiteral(VIBEZ_VERSION_STRING));
     QApplication::setOrganizationName(QStringLiteral("VibeZ"));
+
+    InstallFileLogging();
+    qInfo("VibeZ %s iniciado (Qt %s, %s)", VIBEZ_VERSION_STRING, qVersion(), QSysInfo::prettyProductName().toUtf8().constData());
 
 #ifdef _WIN32
     // A stable AppUserModelID makes the shell group the window correctly and is

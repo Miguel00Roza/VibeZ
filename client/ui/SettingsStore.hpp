@@ -23,6 +23,8 @@ struct AudioSettings {
     bool noiseSuppression{true};
     bool automaticGain{true};
     bool voiceActivity{true};
+    // Minimum level, in dBFS, for the gate to open. Higher is less sensitive.
+    int voiceActivityThresholdDb{-45}; // -60..-6
     int noiseSuppressionLevel{-25}; // dB, -60..-6
 };
 

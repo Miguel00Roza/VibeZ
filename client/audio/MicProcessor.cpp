@@ -20,9 +20,24 @@ constexpr int kEchoSuppressDb = -40;
 // 300 ms hold keeps the gate open through the natural gaps between words.
 constexpr int kGateHoldFrames = 15;
 constexpr float kGateRelease = 0.72F;
+// WasapiPlayback keeps a 100 ms render buffer, so the audio being heard now
+// entered the mixer 100 ms ago. Aligning the echo reference with what actually
+// leaves the speakers leaves the adaptive filter free for the acoustic path.
+constexpr int kPlaybackReferenceDelayMs = 100;
 
 std::int16_t ToPcm(const float value) {
     return static_cast<std::int16_t>(std::lround(std::clamp(value, -32768.0F, 32767.0F)));
+}
+
+float FrameLevelDb(const std::int16_t* samples, const std::size_t count) {
+    if (count == 0) return -120.0F;
+    double sum = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const double value = static_cast<double>(samples[i]);
+        sum += value * value;
+    }
+    const double rms = std::sqrt(sum / static_cast<double>(count));
+    return static_cast<float>(20.0 * std::log10(std::max(rms, 1.0) / 32768.0));
 }
 
 } // namespace
@@ -169,31 +184,36 @@ void MicProcessor::Process(const std::span<const std::int16_t> input, const std:
         hp[i] = ToPcm(y);
     }
 
-    // 2. Echo cancellation against the most recent playback frame. The
-    //    adaptive tail absorbs the WASAPI output latency.
+    // 2. Echo cancellation against the playback frame that is audible now,
+    //    i.e. the one pushed into the 100 ms WASAPI buffer earlier.
     auto& staged = impl_->echoScratch;
     if (impl_->settings.echoCancellation && impl_->echo) {
         auto& ref = impl_->referenceScratch;
-        if (impl_->reference.size() >= frames) {
-            std::copy(impl_->reference.end() - static_cast<std::ptrdiff_t>(frames),
-                      impl_->reference.end(), ref.begin());
-        } else {
-            // Not enough history yet: pad with silence on the left so the
-            // newest samples stay aligned with the current capture frame.
-            const auto have = impl_->reference.size();
-            std::fill(ref.begin(), ref.begin() + static_cast<std::ptrdiff_t>(frames - have), 0);
-            std::copy(impl_->reference.begin(), impl_->reference.end(),
-                      ref.begin() + static_cast<std::ptrdiff_t>(frames - have));
-        }
+        const auto delay = static_cast<std::size_t>(impl_->sampleRate) *
+                           kPlaybackReferenceDelayMs / 1000;
+        const std::size_t end = impl_->reference.size() > delay ? impl_->reference.size() - delay : 0;
+        const std::size_t start = end > frames ? end - frames : 0;
+        const std::size_t have = end - start;
+        // Before the delayed window fills, the speaker is still playing the
+        // silent buffer prefill, so padding with zeroes is the correct reference.
+        std::fill(ref.begin(), ref.begin() + static_cast<std::ptrdiff_t>(frames - have), 0);
+        std::copy(impl_->reference.begin() + static_cast<std::ptrdiff_t>(start),
+                  impl_->reference.begin() + static_cast<std::ptrdiff_t>(end),
+                  ref.begin() + static_cast<std::ptrdiff_t>(frames - have));
         speex_echo_cancellation(impl_->echo, hp.data(), ref.data(), staged.data());
     } else {
         std::copy(hp.begin(), hp.begin() + static_cast<std::ptrdiff_t>(frames), staged.begin());
     }
 
-    // 3. Noise suppression, AGC and VAD.
+    // 3. Noise suppression, AGC and VAD. The level threshold is an extra guard
+    //    on top of Speex's detector so quiet room noise cannot open the gate
+    //    while normal speech still passes.
     if (impl_->preprocessActive && impl_->preprocess) {
         const int vad = speex_preprocess_run(impl_->preprocess, staged.data());
-        impl_->voiceActive.store(vad != 0);
+        const float levelDb = FrameLevelDb(staged.data(), frames);
+        const float thresholdDb =
+            static_cast<float>(std::clamp(impl_->settings.voiceActivityThresholdDb, -60, -6));
+        impl_->voiceActive.store(vad != 0 && levelDb >= thresholdDb);
     } else {
         impl_->voiceActive.store(true);
     }

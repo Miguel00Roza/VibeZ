@@ -4,10 +4,13 @@
 #include "client/audio/WasapiCapture.hpp"
 #include "client/audio/WasapiDevices.hpp"
 #include "client/audio/WasapiPlayback.hpp"
+#include "client/ui/AppPaths.hpp"
 #include "VibeZVersion.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
@@ -24,6 +27,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <atomic>
@@ -324,6 +328,20 @@ void SettingsDialog::buildAudioTab(QWidget* tab) {
     voiceActivity_->setChecked(settings_.audio.voiceActivity);
     voiceActivity_->setToolTip(QStringLiteral("Silencia o microfone nos intervalos entre as falas."));
 
+    vadThresholdSlider_ = new QSlider(Qt::Horizontal);
+    vadThresholdSlider_->setObjectName(QStringLiteral("vadThresholdSlider"));
+    vadThresholdSlider_->setRange(-60, -6);
+    vadThresholdSlider_->setValue(settings_.audio.voiceActivityThresholdDb);
+    vadThresholdSlider_->setToolTip(
+        QStringLiteral("Nível mínimo para o portão abrir. Valores maiores exigem falar mais alto "
+                       "e deixam menos ruído de fundo passar."));
+    vadThresholdLabel_ = new QLabel;
+    vadThresholdLabel_->setMinimumWidth(64);
+    auto* vadRow = new QHBoxLayout;
+    vadRow->addWidget(new QLabel(QStringLiteral("Nível mínimo")));
+    vadRow->addWidget(vadThresholdSlider_, 1);
+    vadRow->addWidget(vadThresholdLabel_);
+
     noiseLevelSlider_ = new QSlider(Qt::Horizontal);
     noiseLevelSlider_->setObjectName(QStringLiteral("noiseLevelSlider"));
     noiseLevelSlider_->setRange(-60, -6);
@@ -339,12 +357,17 @@ void SettingsDialog::buildAudioTab(QWidget* tab) {
     treatmentLayout->addLayout(noiseRow);
     treatmentLayout->addWidget(automaticGain_);
     treatmentLayout->addWidget(voiceActivity_);
+    treatmentLayout->addLayout(vadRow);
     layout->addWidget(treatment);
 
     connect(noiseSuppression_, &QCheckBox::toggled, noiseLevelSlider_, &QWidget::setEnabled);
     noiseLevelSlider_->setEnabled(settings_.audio.noiseSuppression);
     connect(noiseLevelSlider_, &QSlider::valueChanged, this, &SettingsDialog::updateNoiseLabel);
     updateNoiseLabel(noiseLevelSlider_->value());
+    connect(voiceActivity_, &QCheckBox::toggled, vadThresholdSlider_, &QWidget::setEnabled);
+    vadThresholdSlider_->setEnabled(settings_.audio.voiceActivity);
+    connect(vadThresholdSlider_, &QSlider::valueChanged, this, &SettingsDialog::updateVadLabel);
+    updateVadLabel(vadThresholdSlider_->value());
 
     testStatus_ = new QLabel;
     testStatus_->setObjectName(QStringLiteral("testStatus"));
@@ -519,10 +542,20 @@ void SettingsDialog::buildUpdatesTab(QWidget* tab) {
     installUpdateButton_->setObjectName(QStringLiteral("installUpdateButton"));
     installUpdateButton_->setCursor(Qt::PointingHandCursor);
     installUpdateButton_->setVisible(false);
+    auto* openLogsButton = new QPushButton(QStringLiteral("Abrir pasta de logs"));
+    openLogsButton->setObjectName(QStringLiteral("openLogsButton"));
+    openLogsButton->setCursor(Qt::PointingHandCursor);
+    openLogsButton->setToolTip(QStringLiteral("Abre a pasta com o histórico do cliente para enviar em um relato de problema."));
     row->addWidget(checkUpdatesButton_);
     row->addWidget(installUpdateButton_);
+    row->addSpacing(8);
+    row->addWidget(openLogsButton);
     row->addStretch(1);
     layout->addLayout(row);
+    connect(openLogsButton, &QPushButton::clicked, this, [] {
+        QDir().mkpath(vibez::ui::LogDirectory());
+        QDesktopServices::openUrl(QUrl::fromLocalFile(vibez::ui::LogDirectory()));
+    });
 
     updateStatus_ = new QLabel(QStringLiteral("Ainda não verificado nesta sessão."));
     updateStatus_->setObjectName(QStringLiteral("updateStatus"));
@@ -617,6 +650,10 @@ void SettingsDialog::updateNoiseLabel(const int value) {
     noiseLevelLabel_->setText(QStringLiteral("%1 dB").arg(value));
 }
 
+void SettingsDialog::updateVadLabel(const int value) {
+    vadThresholdLabel_->setText(QStringLiteral("%1 dBFS").arg(value));
+}
+
 void SettingsDialog::toggleMicrophoneTest(const bool active) {
     if (!active) {
         micTesting_ = false;
@@ -709,6 +746,7 @@ void SettingsDialog::saveWidgets() {
     settings_.audio.noiseSuppression = noiseSuppression_->isChecked();
     settings_.audio.automaticGain = automaticGain_->isChecked();
     settings_.audio.voiceActivity = voiceActivity_->isChecked();
+    settings_.audio.voiceActivityThresholdDb = vadThresholdSlider_->value();
     settings_.audio.noiseSuppressionLevel = noiseLevelSlider_->value();
 
     settings_.video.fps = fpsSpin_->value();
