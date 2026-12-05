@@ -28,6 +28,7 @@ public:
     void hide();
 
     void setMuted(bool muted);
+    void refreshIcon();
     void setDeafened(bool deafened);
     void setIdentity(const QString& nickname, bool connected);
 

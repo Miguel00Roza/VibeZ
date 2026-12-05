@@ -42,9 +42,11 @@ QWidget* SliderRow(const QString& title, const int maximum, const int value, con
 
     auto* header = new QHBoxLayout;
     auto* label = new QLabel(title);
-    label->setStyleSheet(QStringLiteral("color: #b5bac1; font-size: 12px;"));
+    label->setStyleSheet(QStringLiteral("color: %1; font-size: 12px;")
+                             .arg(theme::mutedTextColor().name()));
     auto* readout = new QLabel(QStringLiteral("%1%").arg(value));
-    readout->setStyleSheet(QStringLiteral("color: #f2f3f5; font-size: 12px; font-weight: 600;"));
+    readout->setStyleSheet(QStringLiteral("color: %1; font-size: 12px; font-weight: 600;")
+                               .arg(theme::primaryTextColor().name()));
     header->addWidget(label, 1);
     header->addWidget(readout);
     layout->addLayout(header);

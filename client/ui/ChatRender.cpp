@@ -1,4 +1,5 @@
 #include "client/ui/ChatRender.hpp"
+#include "client/ui/Theme.hpp"
 
 namespace vibez::ui {
 namespace {
@@ -13,9 +14,11 @@ QString EscapeAndHighlight(const QString& text, const QString& nickname) {
     int index = escaped.indexOf(term, 0, Qt::CaseInsensitive);
     while (index >= 0) {
         const QString hit = escaped.mid(index, term.size());
+        const QColor accent = theme::accentColor();
         const QString replacement = QStringLiteral(
-            "<span style=\"color:#ffffff;background:#5865f2;border-radius:3px;padding:0 3px;\">%1</span>")
-            .arg(hit);
+            "<span style=\"color:%1;background:%2;border-radius:3px;padding:0 3px;\">%3</span>")
+            .arg(accent.lightness() < 145 ? QStringLiteral("#ffffff") : QStringLiteral("#202127"),
+                 accent.name(), hit);
         escaped.replace(index, term.size(), replacement);
         index = escaped.indexOf(term, index + replacement.size(), Qt::CaseInsensitive);
     }
@@ -46,21 +49,23 @@ QString ChatMessageHtml(const ChatEntry& entry, const QString& authorColor, cons
 
     // A mention paints the whole row; grouping only affects the header.
     const QString rowStyle =
-        mention ? QStringLiteral("margin:0 0 8px 0;background-color:#3c3f6b;"
-                                 "border-left:3px solid #5865f2;padding:3px 6px;")
+        mention ? QStringLiteral("margin:0 0 8px 0;background-color:%1;"
+                                 "border-left:3px solid %2;padding:3px 6px;")
+                                 .arg(theme::accentSurfaceColor().name(), theme::accentColor().name())
                 : QStringLiteral("margin:0 0 8px 0;");
 
     if (grouped) {
-        return QStringLiteral("<div style=\"%1\"><div style=\"color:#dbdee1;\">%2</div></div>")
-            .arg(rowStyle, text);
+        return QStringLiteral("<div style=\"%1\"><div style=\"color:%2;\">%3</div></div>")
+            .arg(rowStyle, theme::primaryTextColor().name(), text);
     }
     return QStringLiteral(
                "<div style=\"%1\">"
-               "<div style=\"font-size:11px;color:#949ba4;\">%2&nbsp;"
+               "<div style=\"font-size:11px;color:%5;\">%2&nbsp;"
                "<span style=\"color:%3;font-weight:600;\">%4</span></div>"
-               "<div style=\"color:#dbdee1;\">%5</div>"
+               "<div style=\"color:%6;\">%7</div>"
                "</div>")
-        .arg(rowStyle, when, authorColor, author.toHtmlEscaped(), text);
+        .arg(rowStyle, when, authorColor, author.toHtmlEscaped(), theme::mutedDimColor().name(),
+             theme::primaryTextColor().name(), text);
 }
 
 } // namespace vibez::ui

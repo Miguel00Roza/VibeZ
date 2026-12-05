@@ -5,9 +5,11 @@
 #include "client/audio/WasapiDevices.hpp"
 #include "client/audio/WasapiPlayback.hpp"
 #include "client/ui/AppPaths.hpp"
+#include "client/ui/Theme.hpp"
 #include "VibeZVersion.hpp"
 
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
@@ -161,8 +163,9 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, const bool connected
     sections_->setObjectName(QStringLiteral("settingsSections"));
     sections_->setFrameShape(QFrame::NoFrame);
     sections_->setFocusPolicy(Qt::NoFocus);
-    for (const QString& section : {QStringLiteral("Áudio"), QStringLiteral("Identidade"),
-                                   QStringLiteral("Vídeo"), QStringLiteral("Atualizações")}) {
+    for (const QString& section : {QStringLiteral("Aparência"), QStringLiteral("Áudio"),
+                                   QStringLiteral("Identidade"), QStringLiteral("Vídeo"),
+                                   QStringLiteral("Atualizações")}) {
         auto* item = new QListWidgetItem(section);
         item->setSizeHint(QSize(0, 38));
         sections_->addItem(item);
@@ -173,14 +176,17 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, const bool connected
 
     stack_ = new QStackedWidget;
     stack_->setObjectName(QStringLiteral("settingsStack"));
+    auto* appearanceTab = new QWidget;
     auto* audioTab = new QWidget;
     auto* identityTab = new QWidget;
     auto* videoTab = new QWidget;
     auto* updatesTab = new QWidget;
+    buildAppearanceTab(appearanceTab);
     buildAudioTab(audioTab);
     buildIdentityTab(identityTab);
     buildVideoTab(videoTab);
     buildUpdatesTab(updatesTab);
+    stack_->addWidget(appearanceTab);
     stack_->addWidget(audioTab);
     stack_->addWidget(identityTab);
     stack_->addWidget(videoTab);
@@ -592,6 +598,94 @@ void SettingsDialog::buildUpdatesTab(QWidget* tab) {
     });
 }
 
+void SettingsDialog::buildAppearanceTab(QWidget* tab) {
+    auto* layout = new QVBoxLayout(tab);
+    layout->setContentsMargins(28, 24, 28, 24);
+    layout->setSpacing(14);
+
+    auto* title = new QLabel(QStringLiteral("Aparência"));
+    title->setObjectName(QStringLiteral("settingsTitle"));
+    auto* subtitle = new QLabel(QStringLiteral("Personalize as cores e o tamanho da interface."));
+    subtitle->setObjectName(QStringLiteral("hint"));
+    layout->addWidget(title);
+    layout->addWidget(subtitle);
+
+    auto* card = new QGroupBox(QStringLiteral("Tema"), tab);
+    auto* form = new QFormLayout(card);
+    form->setSpacing(12);
+
+    themePresetCombo_ = new QComboBox(card);
+    themePresetCombo_->setObjectName(QStringLiteral("themePresetCombo"));
+    themePresetCombo_->addItem(QStringLiteral("Escuro VibeZ"), QStringLiteral("dark"));
+    themePresetCombo_->addItem(QStringLiteral("OLED"), QStringLiteral("oled"));
+    themePresetCombo_->addItem(QStringLiteral("Aubergine"), QStringLiteral("aubergine"));
+    themePresetCombo_->addItem(QStringLiteral("Claro"), QStringLiteral("light"));
+    int presetIndex = themePresetCombo_->findData(settings_.appearance.theme);
+    themePresetCombo_->setCurrentIndex(presetIndex < 0 ? 0 : presetIndex);
+
+    accentColor_ = settings_.appearance.accentColor;
+    accentColorButton_ = new QPushButton(QStringLiteral("Escolher cor…"), card);
+    accentColorButton_->setObjectName(QStringLiteral("accentColorButton"));
+    accentColorButton_->setCursor(Qt::PointingHandCursor);
+    auto updateAccentButton = [this] {
+        const QColor accent(accentColor_);
+        accentColorButton_->setStyleSheet(QStringLiteral("QPushButton { background: %1; color: %2; }")
+            .arg(accent.name(), accent.lightness() < 135 ? QStringLiteral("white") : QStringLiteral("#202127")));
+    };
+    updateAccentButton();
+    connect(accentColorButton_, &QPushButton::clicked, this, [this, updateAccentButton] {
+        const QColor chosen = QColorDialog::getColor(QColor(accentColor_), this,
+                                                      QStringLiteral("Cor de destaque"));
+        if (!chosen.isValid()) return;
+        accentColor_ = chosen.name();
+        updateAccentButton();
+        emitAppearancePreview();
+    });
+
+    uiScaleCombo_ = new QComboBox(card);
+    uiScaleCombo_->setObjectName(QStringLiteral("uiScaleCombo"));
+    for (const int scale : {90, 100, 110, 120})
+        uiScaleCombo_->addItem(QStringLiteral("%1%2").arg(scale).arg(QChar('%')), scale);
+    const int scaleIndex = uiScaleCombo_->findData(settings_.appearance.scalePercent);
+    uiScaleCombo_->setCurrentIndex(scaleIndex < 0 ? 1 : scaleIndex);
+
+    form->addRow(QStringLiteral("Paleta"), themePresetCombo_);
+    form->addRow(QStringLiteral("Cor de destaque"), accentColorButton_);
+    form->addRow(QStringLiteral("Escala da interface"), uiScaleCombo_);
+    layout->addWidget(card);
+
+    auto* note = new QLabel(QStringLiteral("As alterações aparecem na hora. Se fechar com Cancelar, o tema anterior será restaurado."));
+    note->setObjectName(QStringLiteral("hint"));
+    note->setWordWrap(true);
+    layout->addWidget(note);
+
+    auto* reset = new QPushButton(QStringLiteral("Restaurar aparência padrão"), tab);
+    reset->setObjectName(QStringLiteral("ghostButton"));
+    reset->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(reset, 0, Qt::AlignLeft);
+    layout->addStretch(1);
+
+    connect(themePresetCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this] { emitAppearancePreview(); });
+    connect(uiScaleCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this] { emitAppearancePreview(); });
+    connect(reset, &QPushButton::clicked, this, [this, updateAccentButton] {
+        themePresetCombo_->setCurrentIndex(themePresetCombo_->findData(QStringLiteral("dark")));
+        accentColor_ = QStringLiteral("#5865f2");
+        updateAccentButton();
+        uiScaleCombo_->setCurrentIndex(uiScaleCombo_->findData(100));
+        emitAppearancePreview();
+    });
+}
+
+void SettingsDialog::emitAppearancePreview() {
+    AppearanceSettings appearance;
+    appearance.theme = themePresetCombo_->currentData().toString();
+    appearance.accentColor = accentColor_;
+    appearance.scalePercent = uiScaleCombo_->currentData().toInt();
+    emit appearancePreviewChanged(appearance);
+}
+
 void SettingsDialog::setUpdateStatus(const QString& text, const bool busy) {
     if (!updateStatus_) return;
     updateStatus_->setText(text);
@@ -741,6 +835,9 @@ void SettingsDialog::stopTests() {
 }
 
 void SettingsDialog::saveWidgets() {
+    settings_.appearance.theme = themePresetCombo_->currentData().toString();
+    settings_.appearance.accentColor = accentColor_;
+    settings_.appearance.scalePercent = uiScaleCombo_->currentData().toInt();
     const QString nickname = nicknameEdit_->text().trimmed();
     if (!nickname.isEmpty()) settings_.identity.nickname = nickname;
     const QString host = hostEdit_->text().trimmed();

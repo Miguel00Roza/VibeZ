@@ -76,6 +76,13 @@ struct UpdateSettings {
     qint64 lastCheckUtc{};
 };
 
+struct AppearanceSettings {
+    // Preset id: dark, oled, aubergine or light.
+    QString theme{QStringLiteral("dark")};
+    QString accentColor{QStringLiteral("#5865f2")};
+    int scalePercent{100}; // 90..120
+};
+
 // Volumes are remembered per nickname, not per session id: ids are assigned by
 // the server on every connection, so they cannot identify anyone across runs.
 struct UserAudioSettings {
@@ -93,6 +100,7 @@ struct AppSettings {
     StageSettings stage;
     TraySettings tray;
     UpdateSettings updates;
+    AppearanceSettings appearance;
     QHash<QString, UserAudioSettings> userAudio; // key: nickname
     QByteArray windowGeometry;
 

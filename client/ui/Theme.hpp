@@ -3,6 +3,8 @@
 #include <QColor>
 #include <QString>
 
+#include "client/ui/SettingsStore.hpp"
+
 class QApplication;
 
 namespace vibez::ui {
@@ -30,10 +32,15 @@ inline const QString kRed = QStringLiteral("#f23f43");
 inline const QString kYellow = QStringLiteral("#f0b232");
 
 // Applies palette + stylesheet to the whole application.
-void apply(QApplication& app);
+void apply(QApplication& app, const AppearanceSettings& appearance = {});
 
 // Single global sheet, so widgets built in code only need an object name.
-[[nodiscard]] QString styleSheet();
+[[nodiscard]] QString styleSheet(const AppearanceSettings& appearance = {});
+[[nodiscard]] QColor accentColor();
+[[nodiscard]] QColor accentSurfaceColor();
+[[nodiscard]] QColor primaryTextColor();
+[[nodiscard]] QColor mutedTextColor();
+[[nodiscard]] QColor mutedDimColor();
 
 // Deterministic colour for a participant avatar, based on the nickname.
 [[nodiscard]] QColor avatarColor(const QString& name);

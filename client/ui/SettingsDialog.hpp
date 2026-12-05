@@ -43,6 +43,7 @@ public:
     void clearUpdateAvailable();
 
 signals:
+    void appearancePreviewChanged(const vibez::ui::AppearanceSettings& appearance);
     // The user asked to reconnect so a new nickname takes effect.
     void reconnectRequested();
     // The dialog does not touch the network itself: MainWindow runs the check
@@ -59,6 +60,8 @@ private:
     void buildIdentityTab(QWidget* tab);
     void buildVideoTab(QWidget* tab);
     void buildUpdatesTab(QWidget* tab);
+    void buildAppearanceTab(QWidget* tab);
+    void emitAppearancePreview();
     void reloadDevices();
     void saveWidgets();
     void stopTests();
@@ -116,6 +119,11 @@ private:
     QPushButton* installUpdateButton_{};
     QLabel* updateStatus_{};
     QLabel* updateNotes_{};
+
+    QComboBox* themePresetCombo_{};
+    QPushButton* accentColorButton_{};
+    QComboBox* uiScaleCombo_{};
+    QString accentColor_;
 
     QTimer testTimer_;
     QElapsedTimer testElapsed_;

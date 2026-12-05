@@ -68,6 +68,7 @@ private:
     QWidget* buildMemberPanel();
 
     void openSettings();
+    void applyAppearance(const vibez::ui::AppearanceSettings& appearance);
     // Live transport statistics (ping/loss/jitter/bitrate) plus the Force-TCP
     // override. Opened from the server menu; the dialog polls the controller once
     // per second while it is open.

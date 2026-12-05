@@ -1,6 +1,7 @@
 #include "client/ui/SettingsStore.hpp"
 
 #include <QDir>
+#include <QColor>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -109,6 +110,19 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
     if (lastCheck > 0) settings.updates.lastCheckUtc = lastCheck;
     ini.endGroup();
 
+    ini.beginGroup(QStringLiteral("appearance"));
+    const QString theme = ini.value(QStringLiteral("theme"), QStringLiteral("dark")).toString();
+    if (theme == QLatin1String("dark") || theme == QLatin1String("oled") ||
+        theme == QLatin1String("aubergine") || theme == QLatin1String("light")) {
+        settings.appearance.theme = theme;
+    }
+    const QString accent = ini.value(QStringLiteral("accentColor"), QStringLiteral("#5865f2")).toString();
+    const QColor parsedAccent(accent);
+    if (parsedAccent.isValid()) settings.appearance.accentColor = parsedAccent.name();
+    settings.appearance.scalePercent =
+        ClampInt(ini.value(QStringLiteral("scalePercent"), 100).toInt(), 90, 120, 100);
+    ini.endGroup();
+
     // Per-user audio is a JSON map under one key: nicknames are free text (and
     // may contain '/'), so they must not become INI group names. The JSON is
     // base64-encoded because INI treats quotes and backslashes specially.
@@ -195,6 +209,12 @@ void AppSettings::SaveTo(const QString& path) const {
     ini.beginGroup(QStringLiteral("update"));
     ini.setValue(QStringLiteral("checkOnStartup"), updates.checkOnStartup);
     ini.setValue(QStringLiteral("lastCheckUtc"), updates.lastCheckUtc);
+    ini.endGroup();
+
+    ini.beginGroup(QStringLiteral("appearance"));
+    ini.setValue(QStringLiteral("theme"), appearance.theme);
+    ini.setValue(QStringLiteral("accentColor"), appearance.accentColor);
+    ini.setValue(QStringLiteral("scalePercent"), appearance.scalePercent);
     ini.endGroup();
 
     QJsonObject profiles;

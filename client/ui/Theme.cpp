@@ -1,12 +1,14 @@
 #include "client/ui/Theme.hpp"
 
 #include <QApplication>
+#include <QHash>
 #include <QFont>
 #include <QFontDatabase>
 #include <QPalette>
 #include <QRegularExpression>
 #include <QStringList>
 
+#include <algorithm>
 #include <array>
 
 namespace vibez::ui::theme {
@@ -20,6 +22,51 @@ const std::array<QString, 8>& avatarPalette() {
         QStringLiteral("#00a8fc"), QStringLiteral("#f47fff"),
     };
     return palette;
+}
+
+struct ThemeColors {
+    QString rail, sidebar, content, panel, deep, hover, active, input, border;
+    QString text, muted, mutedDim, green, red, yellow;
+};
+
+ThemeColors colorsFor(const QString& preset) {
+    if (preset == QLatin1String("oled")) {
+        return {"#000000", "#080809", "#111214", "#050506", "#000000", "#1b1b1e", "#28282d",
+                "#17171a", "#202024", "#f2f3f5", "#b5bac1", "#949ba4", "#23a55a", "#f23f43", "#f0b232"};
+    }
+    if (preset == QLatin1String("aubergine")) {
+        return {"#17131b", "#241d29", "#302735", "#201a25", "#120f15", "#3a3040", "#483c4f",
+                "#382f3e", "#29232e", "#f5eff8", "#c6b9ce", "#a596ae", "#55b879", "#f06470", "#edbd62"};
+    }
+    if (preset == QLatin1String("light")) {
+        return {"#e4e6eb", "#f1f2f5", "#ffffff", "#f7f8fa", "#ffffff", "#e8eaf0", "#dfe3eb",
+                "#ffffff", "#d5d8df", "#202127", "#4b4f58", "#6b7280", "#168447", "#d9363e", "#9c6900"};
+    }
+    return {"#1e1f22", "#2b2d31", "#313338", "#232428", "#111214", "#35373c", "#404249", "#383a40",
+            "#26282d", "#f2f3f5", "#b5bac1", "#949ba4", "#23a55a", "#f23f43", "#f0b232"};
+}
+
+QColor currentAccent(QStringLiteral("#5865f2"));
+ThemeColors currentColors = colorsFor(QStringLiteral("dark"));
+
+QString accentHover(const QColor& accent) {
+    return accent.darker(118).name();
+}
+
+QString scaledStyleSheet(QString sheet, const int scalePercent) {
+    const QRegularExpression expression(QStringLiteral("font-size: ([0-9]+)px;"));
+    auto matches = expression.globalMatch(sheet);
+    QList<QPair<int, QString>> replacements;
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        const int size = (match.captured(1).toInt() * scalePercent + 50) / 100;
+        replacements.append({match.capturedStart(), QStringLiteral("font-size: %1px;").arg(size)});
+    }
+    for (auto it = replacements.crbegin(); it != replacements.crend(); ++it) {
+        const auto match = expression.match(sheet, it->first);
+        if (match.hasMatch()) sheet.replace(match.capturedStart(), match.capturedLength(), it->second);
+    }
+    return sheet;
 }
 
 } // namespace
@@ -49,7 +96,7 @@ QString initials(const QString& name) {
     return text.toUpper();
 }
 
-void apply(QApplication& app) {
+void apply(QApplication& app, const AppearanceSettings& appearance) {
     QString family = QStringLiteral("Segoe UI");
     const QStringList families = QFontDatabase::families();
     for (const QString& candidate : {QStringLiteral("Segoe UI Variable Text"), QStringLiteral("Segoe UI")}) {
@@ -58,34 +105,49 @@ void apply(QApplication& app) {
             break;
         }
     }
-    QFont font(family, 10);
+    QFont font(family);
+    font.setPointSizeF(10.0 * std::clamp(appearance.scalePercent, 90, 120) / 100.0);
     font.setStyleStrategy(QFont::PreferAntialias);
     app.setFont(font);
 
     QPalette palette;
-    palette.setColor(QPalette::Window, QColor(kContent));
-    palette.setColor(QPalette::WindowText, QColor(kText));
-    palette.setColor(QPalette::Base, QColor(kDeep));
-    palette.setColor(QPalette::AlternateBase, QColor(kPanel));
-    palette.setColor(QPalette::ToolTipBase, QColor(kDeep));
-    palette.setColor(QPalette::ToolTipText, QColor(kText));
-    palette.setColor(QPalette::Text, QColor(kText));
-    palette.setColor(QPalette::Button, QColor(kInput));
-    palette.setColor(QPalette::ButtonText, QColor(kText));
-    palette.setColor(QPalette::BrightText, QColor(kRed));
-    palette.setColor(QPalette::Link, QColor(kAccent));
-    palette.setColor(QPalette::Highlight, QColor(kAccent));
-    palette.setColor(QPalette::HighlightedText, QColor(QStringLiteral("#ffffff")));
-    palette.setColor(QPalette::PlaceholderText, QColor(kMutedDim));
-    palette.setColor(QPalette::Disabled, QPalette::Text, QColor(QStringLiteral("#5c5f66")));
-    palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(QStringLiteral("#5c5f66")));
-    palette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(QStringLiteral("#5c5f66")));
+    const ThemeColors colors = colorsFor(appearance.theme);
+    currentColors = colors;
+    currentAccent = QColor(appearance.accentColor);
+    if (!currentAccent.isValid()) currentAccent = QColor(kAccent);
+    palette.setColor(QPalette::Window, QColor(colors.content));
+    palette.setColor(QPalette::WindowText, QColor(colors.text));
+    palette.setColor(QPalette::Base, QColor(colors.deep));
+    palette.setColor(QPalette::AlternateBase, QColor(colors.panel));
+    palette.setColor(QPalette::ToolTipBase, QColor(colors.deep));
+    palette.setColor(QPalette::ToolTipText, QColor(colors.text));
+    palette.setColor(QPalette::Text, QColor(colors.text));
+    palette.setColor(QPalette::Button, QColor(colors.input));
+    palette.setColor(QPalette::ButtonText, QColor(colors.text));
+    palette.setColor(QPalette::BrightText, QColor(colors.red));
+    palette.setColor(QPalette::Link, currentAccent);
+    palette.setColor(QPalette::Highlight, currentAccent);
+    palette.setColor(QPalette::HighlightedText,
+                     currentAccent.lightness() < 145 ? QColor(QStringLiteral("#ffffff"))
+                                                     : QColor(QStringLiteral("#202127")));
+    palette.setColor(QPalette::PlaceholderText, QColor(colors.mutedDim));
+    palette.setColor(QPalette::Disabled, QPalette::Text, QColor(colors.mutedDim));
+    palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(colors.mutedDim));
+    palette.setColor(QPalette::Disabled, QPalette::WindowText, QColor(colors.mutedDim));
     app.setPalette(palette);
-    app.setStyleSheet(styleSheet());
+    app.setStyleSheet(styleSheet(appearance));
 }
 
-QString styleSheet() {
-    return QStringLiteral(R"(
+QColor accentColor() { return currentAccent; }
+QColor accentSurfaceColor() {
+    return QColor(currentColors.content).lightness() < 128 ? currentAccent.darker(180) : currentAccent.lighter(180);
+}
+QColor primaryTextColor() { return QColor(currentColors.text); }
+QColor mutedTextColor() { return QColor(currentColors.muted); }
+QColor mutedDimColor() { return QColor(currentColors.mutedDim); }
+
+QString styleSheet(const AppearanceSettings& appearance) {
+    QString sheet = QStringLiteral(R"(
         QWidget {
             font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
             font-size: 14px;
@@ -336,6 +398,51 @@ QString styleSheet() {
             padding: 6px 8px;
         }
     )");
+    const ThemeColors colors = colorsFor(appearance.theme);
+    QColor accent(appearance.accentColor);
+    if (!accent.isValid()) accent = QColor(kAccent);
+    const bool defaultDark = appearance.theme == QLatin1String("dark");
+    const QHash<QString, QString> replacements{
+        {"#1e1f22", colors.rail}, {"#2b2d31", colors.sidebar}, {"#313338", colors.content},
+        {"#232428", colors.panel}, {"#111214", colors.deep}, {"#35373c", colors.hover},
+        {"#404249", colors.active}, {"#383a40", colors.input}, {"#26282d", colors.border},
+        {"#f2f3f5", colors.text}, {"#dbdee1", colors.text},
+        {"#b5bac1", colors.muted}, {"#949ba4", colors.mutedDim},
+        {"#5865f2", accent.name()}, {"#4752c4", accentHover(accent)},
+        {"#23a55a", colors.green}, {"#f23f43", colors.red}, {"#f0b232", colors.yellow},
+        {"#1a1b1e", defaultDark ? QStringLiteral("#1a1b1e") : colors.border},
+        {"#4e5058", defaultDark ? QStringLiteral("#4e5058") : colors.active},
+        {"#6d6f78", defaultDark ? QStringLiteral("#6d6f78") : colors.hover},
+        {"#3f4147", defaultDark ? QStringLiteral("#3f4147") : colors.active},
+        {"#393c41", defaultDark ? QStringLiteral("#393c41") : colors.hover},
+        {"#da373c", colors.red}, {"#a12828", defaultDark ? QStringLiteral("#a12828") : colors.red},
+        {"#5c5f66", defaultDark ? QStringLiteral("#5c5f66") : colors.mutedDim},
+        {"#6b6f76", defaultDark ? QStringLiteral("#6b6f76") : colors.mutedDim},
+        {"#80848e", defaultDark ? QStringLiteral("#80848e") : colors.mutedDim},
+        {"#3c3f6b", accent.lighter(175).name()},
+        {"#3d3115", defaultDark ? QStringLiteral("#3d3115") : QStringLiteral("#fff3cd")}
+    };
+    const QRegularExpression hex(QStringLiteral("#[0-9a-fA-F]{6}"));
+    QString result;
+    int offset = 0;
+    auto matches = hex.globalMatch(sheet);
+    while (matches.hasNext()) {
+        const auto match = matches.next();
+        result += sheet.mid(offset, match.capturedStart() - offset);
+        result += replacements.value(match.captured(), match.captured());
+        offset = match.capturedEnd();
+    }
+    result += sheet.mid(offset);
+    const QString accentText = accent.lightness() < 145 ? QStringLiteral("#ffffff") : QStringLiteral("#202127");
+    result += QStringLiteral(
+        "\nQPushButton#primaryButton, QPushButton:checked { color: %1; }\n"
+        "QPushButton#userPanelButton:checked { color: #ffffff; }\n"
+        "QPushButton#userPanelButton[voice=\"true\"]:checked { color: %2; }\n"
+        "QPushButton#railButton:hover { color: %1; }\n"
+        "QWidget#badge, QLabel#badgeText { color: %1; }\n"
+        "QListWidget::item:selected { color: %3; }\n")
+                  .arg(accentText, colors.text, colors.text);
+    return scaledStyleSheet(result, std::clamp(appearance.scalePercent, 90, 120));
 }
 
 } // namespace vibez::ui::theme

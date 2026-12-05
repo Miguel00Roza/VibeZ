@@ -104,10 +104,10 @@ int main(int argc, char** argv) {
     SetCurrentProcessExplicitAppUserModelID(L"VibeZ.Client");
 #endif
 
-    QApplication::setWindowIcon(QIcon(vibez::ui::icons::appIcon(256)));
-
     app.setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
-    vibez::ui::theme::apply(app);
+    const vibez::ui::AppSettings startupSettings = vibez::ui::AppSettings::Load();
+    vibez::ui::theme::apply(app, startupSettings.appearance);
+    QApplication::setWindowIcon(QIcon(vibez::ui::icons::appIcon(256)));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Cliente de voz VibeZ"));

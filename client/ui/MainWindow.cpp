@@ -37,6 +37,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QIcon>
 #include <QImage>
 #include <QKeySequence>
 #include <QLabel>
@@ -182,6 +183,7 @@ vibez::audio::AudioProcessingSettings ToAudioProcessing(const vibez::ui::AudioSe
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new SessionController(this)) {
     settings_ = vibez::ui::AppSettings::Load();
+    vibez::ui::theme::apply(*qApp, settings_.appearance);
     shareFps_ = settings_.video.fps;
     shareJpegQuality_ = settings_.video.jpegQuality;
     shareMaxWidth_ = settings_.video.maxWidth;
@@ -1973,6 +1975,10 @@ void MainWindow::openSettings() {
     bool reconnect = false;
     bool installUpdate = false;
     connect(&dialog, &vibez::ui::SettingsDialog::reconnectRequested, this, [&reconnect] { reconnect = true; });
+    connect(&dialog, &vibez::ui::SettingsDialog::appearancePreviewChanged, this,
+            [this](const vibez::ui::AppearanceSettings& appearance) {
+                applyAppearance(appearance);
+            });
     connect(&dialog, &vibez::ui::SettingsDialog::checkForUpdatesRequested, this,
             [this] { startUpdateCheck(true); });
     connect(&dialog, &vibez::ui::SettingsDialog::installUpdateRequested, this,
@@ -2019,7 +2025,10 @@ void MainWindow::openSettings() {
     updateDialogOpen_ = true;
     const int dialogResult = dialog.exec();
     updateDialogOpen_ = false;
-    if (dialogResult != QDialog::Accepted) return;
+    if (dialogResult != QDialog::Accepted) {
+        applyAppearance(settings_.appearance);
+        return;
+    }
 
     const vibez::ui::AppSettings previous = settings_;
     settings_ = dialog.settings();
@@ -2163,8 +2172,20 @@ void MainWindow::showNetworkStats() {
     dialog->open();
 }
 
+void MainWindow::applyAppearance(const vibez::ui::AppearanceSettings& appearance) {
+    vibez::ui::theme::apply(*qApp, appearance);
+    const QIcon appIcon(vibez::ui::icons::appIcon(256));
+    QApplication::setWindowIcon(appIcon);
+    setWindowIcon(appIcon);
+    if (tray_) tray_->refreshIcon();
+    rebuildChatView();
+    refreshMemberList();
+    refreshUserPanel();
+}
+
 void MainWindow::applySettings(const vibez::ui::AppSettings& previous) {
     Q_UNUSED(previous);
+    applyAppearance(settings_.appearance);
 
     // The login page mirrors the saved preferences; CLI arguments still win
     // once, because main() only overrides them when given explicitly.

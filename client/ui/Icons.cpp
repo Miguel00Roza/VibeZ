@@ -287,8 +287,9 @@ QPixmap appIcon(const int size, const bool muted) {
         badge.setColorAt(0.0, QColor(QStringLiteral("#5c6070")));
         badge.setColorAt(1.0, QColor(QStringLiteral("#3a3d47")));
     } else {
-        badge.setColorAt(0.0, QColor(theme::kAccent));
-        badge.setColorAt(1.0, QColor(QStringLiteral("#4650d8")));
+        const QColor accent = theme::accentColor();
+        badge.setColorAt(0.0, accent);
+        badge.setColorAt(1.0, accent.darker(118));
     }
     painter.setPen(Qt::NoPen);
     painter.setBrush(badge);

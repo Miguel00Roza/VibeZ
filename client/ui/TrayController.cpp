@@ -96,8 +96,12 @@ void TrayController::setMuted(const bool muted) {
         const QSignalBlocker blocker(muteAction_);
         muteAction_->setChecked(muted);
     }
-    if (tray_) tray_->setIcon(QIcon(icons::appIcon(64, muted)));
+    refreshIcon();
     updateTooltip();
+}
+
+void TrayController::refreshIcon() {
+    if (tray_) tray_->setIcon(QIcon(icons::appIcon(64, muted_)));
 }
 
 void TrayController::setDeafened(const bool deafened) {

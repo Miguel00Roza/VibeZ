@@ -6,7 +6,7 @@ VibeZ é uma aplicação nativa para comunicação em tempo real. A fundação a
 
 | Produto | Arquivo | Tamanho |
 |---|---|---|
-| Cliente (voz + tela) | [VibeZ-Setup-0.6.0.exe](dist/VibeZ-Setup-0.6.0.exe) | 11,0 MB |
+| Cliente (voz + tela) | [VibeZ-Setup-0.7.0.exe](dist/VibeZ-Setup-0.7.0.exe) | 11,3 MB |
 | Servidor | [VibeZServer-Setup-0.3.0.exe](dist/VibeZServer-Setup-0.3.0.exe) | 2,7 MB |
 
 Windows 10/11 x64. A instalação é por usuário e não pede administrador. Os instaladores não são assinados digitalmente: se o SmartScreen aparecer, use **Mais informações → Executar assim mesmo**.
@@ -18,9 +18,14 @@ A release oficial fica em [github.com/Miguel00Roza/VibeZ/releases](https://githu
 SHA256:
 
 ```text
-VibeZ-Setup-0.6.0.exe        BDD221A15A32BABBA49EBEFCB17E97D4A6B9ACEA431C1348EB8F45F67140E186
+VibeZ-Setup-0.7.0.exe        933BC92C2DA4CBB96DE7EDE84F9907EE1D0AA82FA708A7CAD32E2BD2E10F9911
 VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE459393774CEE4B158A2B
 ```
+
+## Novidades da 0.7.0
+
+- **Aparência personalizável**: temas Escuro VibeZ, OLED, Aubergine e Claro, cor de destaque configurável e escala da interface de 90% a 120%, com prévia imediata, restauração do padrão e salvamento entre sessões.
+- **Tema aplicado de ponta a ponta**: paleta atualiza a janela, configurações, seleções, chat e menções; o ícone da janela e da bandeja acompanha a cor de destaque.
 
 ## Novidades da 0.6.0
 
@@ -37,7 +42,7 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 - `VibeZServer.exe`: servidor TCP/UDP, com canal `Lobby`, criação/remoção de canais, entrada/saída, mute e estado de compartilhamento.
 - Servidor headless também compila e roda em Linux/Alpine e em Docker, com os mesmos canais, relay UDP e visualizador web. O cliente gráfico e o áudio WASAPI continuam exclusivos do Windows.
 - `VibeZ.exe`: cliente com interface gráfica Qt 6 (Widgets). Permite conectar, criar/entrar em canais, ver participantes e níveis de voz, mutar o microfone, tratar a voz com cancelamento de eco, supressão de ruído, ganho automático e portão por detecção de voz, ajustar o volume de voz e o volume do som da tela de cada participante, compartilhar a tela com o som do computador, assistir à transmissão de um participante em uma janela própria, pedir keyframe e reiniciar o áudio sem desconectar.
-- **Configurações** (`Ctrl+,`): diálogo com seções Áudio, Identidade, Vídeo e Atualizações — escolha de microfone e alto-falante, teste de microfone com medidor de nível, teste de tom na saída, ganho do microfone (0–200%), tratamento de voz (eco, ruído, ganho automático e detecção de voz), volume de quem fala, apelido/servidor/porta padrão, qualidade do vídeo, aceleração de hardware na captura, push-to-talk e verificação de atualizações. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini` e vale na próxima abertura.
+- **Configurações** (`Ctrl+,`): diálogo com seções Aparência, Áudio, Identidade, Vídeo e Atualizações. Aparência oferece os temas Escuro VibeZ, OLED, Aubergine e Claro, cor de destaque personalizável e escala da interface com prévia imediata. As demais seções incluem escolha de microfone e alto-falante, testes de áudio, tratamento de voz, qualidade de vídeo, push-to-talk e verificação de atualizações. Tudo fica salvo em `%APPDATA%\VibeZ\VibeZ.ini`.
 - **Bandeja do Windows**: fechar a janela durante uma chamada só a esconde — a sessão, o áudio e o push-to-talk continuam ativos. O ícone da bandeja fica cinza e cortado quando o microfone está mudo, abre a janela com um clique e oferece **Abrir**, **Microfone**, **Ensurdecer**, **Fechar para a bandeja** (ligado por padrão) e **Sair** (a saída de verdade). Notificações nativas avisam quando alguém entra, sai ou começa a compartilhar, e quando a conexão cai, desde que a janela não esteja em foco.
 - **Atalhos globais**: `Ctrl+Shift+M` alterna o microfone e `Ctrl+Shift+D` alterna o ensurdecer, mesmo com a janela escondida na bandeja. Ensurdecer silencia todo o áudio recebido no próprio cliente (sem avisar o servidor) e muta o microfone junto, como no Discord; ao desensurdecer, o microfone volta apenas se ele estava ativo antes. Se outro programa já usa a combinação, o cliente avisa no registro e segue sem aquele atalho.
 - **Atualizações automáticas**: a versão instalada consulta as releases oficiais no GitHub (no máximo uma vez por dia, se a opção estiver ligada), avisa na bandeja e oferece **Baixar atualização** na tela inicial. O download é conferido com SHA-256 e uma assinatura ECDSA P-256 antes de qualquer execução; o cliente fecha, o instalador roda em silêncio com `/VERYSILENT` e o `VibeZUpdater.exe` reabre o VibeZ já atualizado. A versão atual também aparece no rodapé da tela de conexão, que traz o botão **Verificar atualizações**.
@@ -208,10 +213,11 @@ No painel do usuário, o microfone e o fone ficam lado a lado: **microfone** é 
 
 ## Configurações do cliente
 
-Abra pelo ícone de engrenagem no painel do usuário (na sala), pelo botão **Configurações de áudio** na tela de conexão, ou com `Ctrl+,`. O diálogo tem quatro seções:
+Abra pelo ícone de engrenagem no painel do usuário (na sala), pelo botão **Configurações de áudio** na tela de conexão, ou com `Ctrl+,`. O diálogo tem cinco seções:
 
 | Aba | O que ajusta |
 |---|---|
+| **Aparência** | temas Escuro VibeZ, OLED, Aubergine e Claro; cor de destaque; escala da interface (90–120%); prévia imediata e restauração do padrão |
 | **Áudio** | microfone e alto-falante (com “padrão do Windows” automático), teste de microfone com medidor de nível, tom de teste na saída, ganho do microfone (0–200%), volume de quem fala (0–100%), “compartilhar o som do computador” e o tratamento de voz: cancelamento de eco, supressão de ruído (com intensidade), ganho automático e portão por detecção de voz |
 | **Identidade** | apelido (1–32 bytes), servidor e porta padrão usados na tela de conexão |
 | **Vídeo** | FPS (1–30), qualidade do JPEG (10–95%), largura máxima e bitrate do compartilhamento, aceleração de hardware na captura (Windows Graphics Capture × GDI) e push-to-talk |
@@ -384,7 +390,7 @@ Comandos do cliente de console:
 - `vibez_server_integration_tests`: canais, presença e relay UDP.
 - `vibez_server_config_tests`: leitura do `vibez-server.ini`, chaves globais/desconhecidas, portas inválidas (0, 70000, texto), `web_port=0`, valores parciais e round-trip de gravação.
 - `vibez_settings_tests`: `VibeZ.ini` (padrões sem arquivo, round-trip, valores inválidos corrigidos, modo do palco válido, perfis de áudio por apelido — inclusive com `/` no nome — e remoção de perfis esquecidos).
-- `vibez_settings_dialog_tests`: o diálogo real em modo `offscreen` — seções laterais Áudio/Identidade/Vídeo, ganho/volume, aceitar/cancelar, dispositivo de microfone ausente (erro no teste, sem trocar para o padrão) e push-to-talk.
+- `vibez_settings_dialog_tests`: o diálogo real em modo `offscreen` — seções laterais Aparência/Áudio/Identidade/Vídeo/Atualizações, ganho/volume, aceitar/cancelar, dispositivo de microfone ausente (erro no teste, sem trocar para o padrão) e push-to-talk.
 - `vibez_reconnect_policy_tests`: curva de backoff (dobra, satura no teto, jitter dentro da faixa), configuração degenerada, `Reset()` e orçamento de tentativas.
 - `vibez_chat_tests`: histórico local — round-trip JSONL, limite das mensagens mais novas, isolamento por servidor/canal, linhas corrompidas ignoradas, nomes de arquivo seguros, limpeza por canal, teto de 400 linhas/1 MiB, menção sem diferenciar maiúsculas e HTML com escape/agrupamento.
 - `vibez_chat_input_tests`: o compositor — Enter envia sem inserir linha, Shift+Enter quebra a linha e a altura para de crescer em três linhas.
