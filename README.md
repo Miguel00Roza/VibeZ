@@ -174,7 +174,7 @@ O manifesto (JSON) descreve a versão, as notas e o instalador (nome, tamanho e 
 Para publicar uma versão:
 
 ```powershell
-# 1. Atualize version.txt (ex.: 0.4.1) e compile/teste normalmente.
+# 1. Atualize version.txt (ex.: 0.5.0) e compile/teste normalmente.
 # 2. Gere o instalador, o manifesto e a assinatura.
 powershell -ExecutionPolicy Bypass -File installer\publish-release.ps1 -Notes "Correções de áudio."
 
