@@ -6,7 +6,7 @@ VibeZ é uma aplicação nativa para comunicação em tempo real. A fundação a
 
 | Produto | Arquivo | Tamanho |
 |---|---|---|
-| Cliente (voz + tela) | [VibeZ-Setup-0.5.0.exe](dist/VibeZ-Setup-0.5.0.exe) | 11,0 MB |
+| Cliente (voz + tela) | [VibeZ-Setup-0.6.0.exe](dist/VibeZ-Setup-0.6.0.exe) | 11,0 MB |
 | Servidor | [VibeZServer-Setup-0.3.0.exe](dist/VibeZServer-Setup-0.3.0.exe) | 2,7 MB |
 
 Windows 10/11 x64. A instalação é por usuário e não pede administrador. Os instaladores não são assinados digitalmente: se o SmartScreen aparecer, use **Mais informações → Executar assim mesmo**.
@@ -18,18 +18,19 @@ A release oficial fica em [github.com/Miguel00Roza/VibeZ/releases](https://githu
 SHA256:
 
 ```text
-VibeZ-Setup-0.5.0.exe        252BCD9E87C7599071DCB8695FC7461862633E211669E0CF96D7B7D63C10BED6
+VibeZ-Setup-0.6.0.exe        BDD221A15A32BABBA49EBEFCB17E97D4A6B9ACEA431C1348EB8F45F67140E186
 VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE459393774CEE4B158A2B
 ```
 
-## Novidades da 0.5.0
+## Novidades da 0.6.0
 
-- **Eco melhor**: a referência do cancelamento de eco agora é alinhada ao buffer de reprodução (100 ms), então a própria voz do usuário deixa de voltar pelo alto-falante e o filtro sobra para a acústica da sala.
-- **Opus mais resistente**: voz usa FEC em banda com dica de 10% de perda e DTX (silêncio quase não gasta banda); o som do computador usa o modo de música em 96 kbps para não distorcer música e vídeos.
-- **Portão de voz ajustável**: novo controle de “Nível mínimo” nas configurações de áudio, de −80 a −5 dBFS, para decidir quando o microfone abre.
-- **Tela com zoom e arraste**: role para ampliar, arraste para mover e use `+`, `-` e `0` na janela do visualizador e em tela cheia; o picture-in-picture continua movendo a janela.
-- **Alerta de clipping**: o medidor de microfone fica vermelho quando o sinal chega perto do máximo, avisando para baixar o ganho antes de distorcer.
-- **Diagnóstico mais fácil**: logs do cliente em `%APPDATA%\VibeZ\logs\vibez-client.log` (com rotação em 2 MB) e botão **Abrir pasta de logs** nas configurações.
+- **Qualidade visível por participante**: cada pessoa na lista ganha um ponto verde, amarelo ou vermelho calculado com ping, perda e jitter reais do caminho até ela.
+- **Painel de estatísticas de rede**: no menu do servidor, **Estatísticas de rede** mostra transporte (UDP/TCP), versão do protocolo, ping do servidor, perda de saída, bytes enviados/recebidos, NACKs e a qualidade individual de cada participante, atualizando a cada segundo.
+- **Fallback TCP automático**: se o UDP for bloqueado por firewall ou rede corporativa, o cliente detecta a ausência do eco, muda a mídia para um túnel TCP no mesmo canal de controle e volta para UDP sozinho quando a rede melhora. Também há a opção **Forçar mídia por TCP** no painel.
+- **IPv6 dual-stack**: o servidor escuta em `[::]` aceitando IPv4 e IPv6 na mesma porta, com fallback para IPv4 quando a pilha IPv6 está desligada.
+- **Bitrate adaptativo**: vídeo ajusta o alvo de banda sozinho (AIMD) conforme a perda reportada pelos receptores, e o Opus baixa de 32 para 24 ou 16 kbps quando a rede aperta — voz tem piso próprio para nunca sumir.
+- **NACK e keyframe inteligente**: fragmentos perdidos são pedidos de volta e reenviados; uma rajada de perdas dispara um pedido de quadro-chave para a imagem se recuperar rápido em vez de ficar quebrada.
+- **Protocolo v5 com transição**: o cliente novo usa v5 (capacidades, ping, relatórios e túnel TCP); o servidor continua aceitando clientes v4 e só envia os recursos que cada um declarou suportar.
 
 ## Estado atual
 
@@ -46,15 +47,15 @@ VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE4593937
 - **Indicador de digitando**: enquanto alguém escreve, o rodapé do chat mostra “Fulano está digitando…”, com envio limitado a um aviso a cada 2 segundos e desaparecimento automático após 4 segundos. É opcional no protocolo: clientes antigos simplesmente ignoram.
 - Áudio tolerante a falhas: reprodução e captura abrem de forma independente. Se o microfone falhar (por exemplo, o dispositivo escolhido foi desconectado), a chamada continua e a interface avisa “Ouvindo, mas o microfone falhou…”.
 - `VibeZConsole.exe`: cliente de linha de comando mantido para diagnóstico e automação.
-- Protocolo binário **versão 4**: TCP para controle e UDP para mídia. O áudio da voz e o som do computador viajam como fluxos Opus independentes, identificados por flag. O servidor só encaminha UDP de usuários autenticados no mesmo canal, descarta áudio de usuários mutados e vídeo/som de tela de quem não está compartilhando. Keepalives UDP mantêm o mapeamento NAT e ensinam o endpoint real de cada cliente. A versão 4 não é compatível com clientes/servidores anteriores.
+- Protocolo binário **versão 5**: TCP para controle e UDP para mídia, com túnel TCP opcional quando o UDP está bloqueado. A versão 5 negocia capacidades no Hello, adiciona ping/pong, relatórios de recepção, NACK e keyframe sob demanda; os cabeçalhos de mídia continuam no formato v4 e o servidor ainda aceita clientes v4 durante a transição, restringindo recursos pelo que cada peer declarou. O áudio da voz e o som do computador viajam como fluxos Opus independentes, identificados por flag. O servidor só encaminha mídia de usuários autenticados no mesmo canal, descarta áudio de usuários mutados e vídeo/som de tela de quem não está compartilhando. Keepalives UDP mantêm o mapeamento NAT, confirmam o caminho UDP e ensinam o endpoint real de cada cliente.
 - Áudio ponta a ponta: captura WASAPI em modo compartilhado (48 kHz mono PCM16), quadros Opus de 20 ms (32 kbps para voz e 96 kbps para som da tela, com FEC e DTX na voz), jitter buffer independente por fluxo e usuário, decode, mixagem por usuário e reprodução WASAPI. As threads de áudio usam MMCSS e opt-out de throttling para continuar estáveis com a janela minimizada, e as streams WASAPI se recriam automaticamente após erros de dispositivo.
-- Compartilhamento de tela: captura do monitor ou de uma janela em JPEG, fragmentação em datagramas UDP, remontagem por `(sessão, frame)` com múltiplos frames em voo, envio ritmado com bitrate escolhido (4, 8, 12 ou 20 Mbps; padrão 8 Mbps) e orçamento de bytes por frame derivado de bitrate ÷ FPS para evitar filas e travamentos. A captura usa Windows Graphics Capture por padrão, lendo o quadro direto da GPU; a opção de aceleração de hardware pode ser desligada para usar GDI (monitor), útil em máquinas com driver problemático. O visualizador remoto abre em uma janela própria por participante, com zoom pela roda do mouse e arraste para inspecionar detalhes.
+- Compartilhamento de tela: captura do monitor ou de uma janela em JPEG, fragmentação em datagramas UDP, remontagem por `(sessão, frame)` com múltiplos frames em voo, envio ritmado com bitrate escolhido (4, 8, 12 ou 20 Mbps; padrão 8 Mbps) e orçamento de bytes por frame derivado de bitrate ÷ FPS para evitar filas e travamentos. O teto escolhido é o ponto de partida do controle adaptativo, que reduz sozinho quando os receptores reportam perda e volta a subir quando a rede melhora. A captura usa Windows Graphics Capture por padrão, lendo o quadro direto da GPU; a opção de aceleração de hardware pode ser desligada para usar GDI (monitor), útil em máquinas com driver problemático. O visualizador remoto abre em uma janela própria por participante, com zoom pela roda do mouse e arraste para inspecionar detalhes.
 - Visualizador no navegador: o próprio servidor reutiliza os fragmentos de vídeo já retransmitidos e publica a tela compartilhada em uma página web, sem instalar nada no PC ou no celular. A página tem seletor de quem está compartilhando, acompanhamento automático do compartilhamento mais recente, status ao vivo, resolução, tela cheia, picture-in-picture (com alternativa para navegadores sem a API de janela flutuante), download do quadro atual, reconexão automática e **som do computador** com botão de ativar/desativar e volume próprio.
 - Cliente sem bloqueio: `ClientSession` compartilha rede, áudio e vídeo entre a GUI e o console; a interface apenas consulta eventos e níveis por um timer de 20 ms.
 - Reconexão automática com backoff exponencial e jitter, contador de tentativas exposto à interface e reentrada automática no canal.
-- Testes de protocolo, áudio, dispositivos WASAPI reais, integração do servidor, rede, voz, reconexão, chat (histórico e compositor), configurações (arquivo e diálogo), atualizações (versão, manifesto, assinatura e download) e visualizador web (vídeo e som) sobre o transporte via CTest.
+- Testes de protocolo (incluindo decodificação legada v4), qualidade de rede (perda/jitter/ABR), áudio, dispositivos WASAPI reais, integração do servidor, rede (negociação v5, eco UDP, ping e túnel TCP), voz, reconexão, chat (histórico e compositor), configurações (arquivo e diálogo), atualizações (versão, manifesto, assinatura e download) e visualizador web (vídeo e som) sobre o transporte via CTest.
 
-Ainda não há autenticação por senha, TLS/DTLS nem criptografia. A ausência de autenticação é uma **decisão de projeto**: o acesso é aberto por apelido, sem conta e sem token — quem alcança a porta TCP/UDP do servidor entra. Se um dia for necessário restringir o acesso, o caminho previsto é uma senha única opcional do servidor, e não cadastro por usuário. O vídeo usa JPEG sobre UDP (sem codec diferencial) e o relay de mídia é via servidor; não há conexão P2P nem fallback STUN/TURN. Para uso fora da LAN, hospede o servidor em uma máquina acessível publicamente e libere **a mesma porta TCP e UDP**; CGNAT pode impedir conexões de entrada.
+Ainda não há autenticação por senha, TLS/DTLS nem criptografia. A ausência de autenticação é uma **decisão de projeto**: o acesso é aberto por apelido, sem conta e sem token — quem alcança a porta TCP/UDP do servidor entra. Se um dia for necessário restringir o acesso, o caminho previsto é uma senha única opcional do servidor, e não cadastro por usuário. O vídeo usa JPEG sobre UDP, com fallback automático para TCP quando o UDP não passa (sem codec diferencial), e o relay de mídia é via servidor; não há conexão P2P nem STUN/TURN. Para uso fora da LAN, hospede o servidor em uma máquina acessível publicamente e libere **a mesma porta TCP e UDP**; CGNAT pode impedir conexões de entrada.
 
 ## Compilação (Windows 10/11 x64)
 
@@ -174,7 +175,7 @@ O manifesto (JSON) descreve a versão, as notas e o instalador (nome, tamanho e 
 Para publicar uma versão:
 
 ```powershell
-# 1. Atualize version.txt (ex.: 0.5.0) e compile/teste normalmente.
+# 1. Atualize version.txt (ex.: 0.6.0) e compile/teste normalmente.
 # 2. Gere o instalador, o manifesto e a assinatura.
 powershell -ExecutionPolicy Bypass -File installer\publish-release.ps1 -Notes "Correções de áudio."
 
@@ -376,7 +377,8 @@ Comandos do cliente de console:
 
 `ctest` cobre:
 
-- `vibez_protocol_tests`: framing, validação, limites, keepalive e flags de áudio/vídeo do protocolo v4.
+- `vibez_protocol_tests`: framing, validação, limites, keepalive, flags de áudio/vídeo, negociação v5 e decodificação legada v4.
+- `vibez_quality_stats_tests`: perda/jitter/bitrate por receptor e o controlador AIMD de bitrate.
 - `vibez_audio_tests`: Opus, resampler, framer, jitter buffer, filas, mixer (canais de voz e tela independentes) e o tratamento de voz (cadeia completa sem falhas e portão de ruído silenciando o intervalo).
 - `vibez_audio_device_tests`: captura e reprodução WASAPI reais (requer dispositivos ativos).
 - `vibez_server_integration_tests`: canais, presença e relay UDP.
@@ -388,7 +390,7 @@ Comandos do cliente de console:
 - `vibez_chat_input_tests`: o compositor — Enter envia sem inserir linha, Shift+Enter quebra a linha e a altura para de crescer em três linhas.
 - `vibez_member_list_tests`: lista de participantes — linhas, seleção preservada entre atualizações, marcação de “você” e níveis de fala.
 - `vibez_screen_stage_tests`: palco — placeholder até o primeiro quadro, modos Ajustar/Preencher/1:1, limites de zoom (0,5×–4×), pintura centralizada em cada modo, ciclo de vida das janelas de tela cheia/PiP e duplo clique só com transmissão ativa.
-- `vibez_network_tests`: reconexão, presença, erros, keyframe, relay de voz, som de tela, fragmentos de vídeo, chat e indicador de digitando.
+- `vibez_network_tests`: reconexão, presença, erros, keyframe, relay de voz, som de tela, fragmentos de vídeo, chat, indicador de digitando, negociação v5, eco UDP, ping do servidor e túnel TCP de mídia.
 - `vibez_voice_network_tests`: encode Opus → UDP → decode → mixagem, fluxos de voz/tela e isolamento por canal.
 - `vibez_web_tests`: remontagem de frames no servidor, seleção/auto-follow de quem compartilha, rotas HTTP, streaming MJPEG ao vivo, limite de espectadores, hub de som (decode Opus, PLC em perdas, filtro de voz, início/fim de compartilhamento), rota `/audio.pcm` e caminho completo cliente → servidor → página para vídeo e som.
 
