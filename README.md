@@ -6,7 +6,7 @@ VibeZ é uma aplicação nativa para comunicação em tempo real. A fundação a
 
 | Produto | Arquivo | Tamanho |
 |---|---|---|
-| Cliente (voz + tela) | [VibeZ-Setup-0.4.0.exe](dist/VibeZ-Setup-0.4.0.exe) | 10,9 MB |
+| Cliente (voz + tela) | [VibeZ-Setup-0.4.1.exe](dist/VibeZ-Setup-0.4.1.exe) | 11,0 MB |
 | Servidor | [VibeZServer-Setup-0.3.0.exe](dist/VibeZServer-Setup-0.3.0.exe) | 2,7 MB |
 
 Windows 10/11 x64. A instalação é por usuário e não pede administrador. Os instaladores não são assinados digitalmente: se o SmartScreen aparecer, use **Mais informações → Executar assim mesmo**.
@@ -18,7 +18,7 @@ A release oficial fica em [github.com/Miguel00Roza/VibeZ/releases](https://githu
 SHA256:
 
 ```text
-VibeZ-Setup-0.4.0.exe        7BB5147291A4AB480035D0BC409E6CD2FD041521EE18B9AB5602F4924F785EE3
+VibeZ-Setup-0.4.1.exe        FFDCC1E7169DF21D3AE80FB60D30E805C4594051C49AF182BE2771077F2359EC
 VibeZServer-Setup-0.3.0.exe  D89C9745AB239A2C76E6A8540B2B41E7B80EA28366FE459393774CEE4B158A2B
 ```
 

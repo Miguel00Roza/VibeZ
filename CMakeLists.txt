@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.25)
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/version.txt" VIBEZ_VERSION LIMIT_COUNT 1)
 string(STRIP "${VIBEZ_VERSION}" VIBEZ_VERSION)
 if(NOT VIBEZ_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
-    message(FATAL_ERROR "version.txt must contain a semantic version such as 0.4.0")
+    message(FATAL_ERROR "version.txt must contain a semantic version such as 0.4.1")
 endif()
 
 project(VibeZ VERSION ${VIBEZ_VERSION} LANGUAGES C CXX)
