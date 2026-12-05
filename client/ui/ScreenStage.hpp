@@ -1,7 +1,7 @@
 #pragma once
 
 #include <QImage>
-#include <QPoint>
+#include <QPointF>
 #include <QString>
 #include <QWidget>
 
@@ -31,6 +31,11 @@ public:
     [[nodiscard]] qreal zoom() const;
     void setZoom(qreal zoom);
     void resetZoom();
+    // Dragging pans a zoomed picture. Picture-in-picture disables it so the
+    // same gesture moves the floating window instead.
+    void setPanningEnabled(bool enabled);
+    [[nodiscard]] bool panningEnabled() const;
+    [[nodiscard]] QPointF panOffset() const;
 
 signals:
     void doubleClicked();
@@ -38,13 +43,23 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
 
 private:
+    [[nodiscard]] QRectF scaledRect() const;
+    void clampPan();
+
     QImage image_;
     QString placeholder_;
     Mode mode_{Mode::Fit};
     qreal zoom_{1.0};
+    QPointF pan_;
+    QPoint lastMouse_;
+    bool panning_{};
+    bool panningEnabled_{true};
 };
 
 // Borderless window that mirrors the main stage either full screen or as a

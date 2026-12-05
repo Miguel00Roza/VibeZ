@@ -116,7 +116,7 @@ ScreenViewer::ScreenViewer(QWidget* parent) : QWidget(parent, Qt::Window) {
     footerLayout->setContentsMargins(12, 6, 12, 6);
     footerLayout->setSpacing(8);
 
-    auto* hint = new QLabel(QStringLiteral("Role para ampliar  •  duplo clique para tela cheia"));
+    auto* hint = new QLabel(QStringLiteral("Role para ampliar  •  arraste para mover  •  duplo clique para tela cheia"));
     hint->setObjectName(QStringLiteral("hint"));
     auto* volumeIcon = new QLabel;
     volumeIcon->setPixmap(icons::pixmap(icons::Glyph::Speaker, QColor(theme::kMutedDim), 14));
@@ -296,6 +296,19 @@ void ScreenViewer::keyPressEvent(QKeyEvent* event) {
         return;
     case Qt::Key_R:
         emit keyframeRequested(activeId_);
+        event->accept();
+        return;
+    case Qt::Key_Plus:
+    case Qt::Key_Equal:
+        stage_->setZoom(stage_->zoom() * 1.25);
+        event->accept();
+        return;
+    case Qt::Key_Minus:
+        stage_->setZoom(stage_->zoom() / 1.25);
+        event->accept();
+        return;
+    case Qt::Key_0:
+        stage_->resetZoom();
         event->accept();
         return;
     default:

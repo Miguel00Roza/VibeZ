@@ -281,6 +281,7 @@ QString styleSheet() {
 
         QProgressBar { background: #1e1f22; border: 0; border-radius: 3px; }
         QProgressBar::chunk { background: #23a55a; border-radius: 3px; }
+        QProgressBar[clipping="true"]::chunk { background: #f23f43; }
 
         QSlider::groove:horizontal { height: 8px; background: #4e5058; border-radius: 4px; }
         QSlider::sub-page:horizontal { background: #5865f2; border-radius: 4px; }

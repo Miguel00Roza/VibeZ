@@ -7,6 +7,8 @@
 #include <QImage>
 #include <QMouseEvent>
 
+#include <cmath>
+
 namespace {
 
 using vibez::ui::ScreenStage;
@@ -96,6 +98,42 @@ void TestStageWindowsLifecycle() {
     }
 }
 
+// A zoomed or 1:1 picture larger than the widget can be dragged to inspect the
+// edges; when the whole picture fits, the same drag must do nothing.
+void TestDragPansOnlyWhenThePictureOverflows() {
+    const auto drag = [](ScreenStage& stage, const QPointF& from, const QPointF& to) {
+        QMouseEvent press(QEvent::MouseButtonPress, from, from, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&stage, &press);
+        QMouseEvent move(QEvent::MouseMove, to, to, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&stage, &move);
+        QMouseEvent release(QEvent::MouseButtonRelease, to, to, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&stage, &release);
+    };
+
+    ScreenStage stage;
+    stage.resize(200, 100);
+    stage.setFrame(SolidFrame(QColor(10, 20, 200), QSize(640, 360)));
+
+    // Fit at 1:1 keeps the picture inside the widget: dragging is inert.
+    drag(stage, QPointF(40, 40), QPointF(90, 60));
+    CHECK(std::abs(stage.panOffset().x()) < 0.01 && std::abs(stage.panOffset().y()) < 0.01);
+
+    stage.setMode(ScreenStage::Mode::Actual);
+    drag(stage, QPointF(40, 40), QPointF(70, 60));
+    CHECK(std::abs(stage.panOffset().x() - 30.0) < 0.01);
+    CHECK(std::abs(stage.panOffset().y() - 20.0) < 0.01);
+
+    // Switching presentation resets the offset so the new framing starts centred.
+    stage.setMode(ScreenStage::Mode::Fit);
+    CHECK(std::abs(stage.panOffset().x()) < 0.01 && std::abs(stage.panOffset().y()) < 0.01);
+
+    // Picture-in-picture opts out: the gesture belongs to the floating window.
+    stage.setMode(ScreenStage::Mode::Actual);
+    stage.setPanningEnabled(false);
+    drag(stage, QPointF(40, 40), QPointF(90, 60));
+    CHECK(std::abs(stage.panOffset().x()) < 0.01 && std::abs(stage.panOffset().y()) < 0.01);
+}
+
 void TestDoubleClickOnlyFiresWithFrame() {
     ScreenStage stage;
     stage.resize(200, 100);
@@ -126,6 +164,7 @@ int main(int argc, char** argv) {
     TestModeAndZoomClamping();
     TestPaintCentersFrameInEveryMode();
     TestStageWindowsLifecycle();
+    TestDragPansOnlyWhenThePictureOverflows();
     TestDoubleClickOnlyFiresWithFrame();
     return vibez::test::Finish("vibez_screen_stage_tests");
 }

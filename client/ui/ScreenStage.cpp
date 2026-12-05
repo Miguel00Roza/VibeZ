@@ -38,11 +38,14 @@ ScreenStage::ScreenStage(QWidget* parent) : QWidget(parent) {
 void ScreenStage::setFrame(const QImage& frame) {
     if (frame.isNull()) return;
     image_ = frame;
+    clampPan();
     update();
 }
 
 void ScreenStage::clearFrame(const QString& placeholder) {
     image_ = {};
+    pan_ = {};
+    panning_ = false;
     if (!placeholder.isEmpty()) placeholder_ = placeholder;
     update();
 }
@@ -61,6 +64,8 @@ ScreenStage::Mode ScreenStage::mode() const { return mode_; }
 void ScreenStage::setMode(const Mode mode) {
     if (mode_ == mode) return;
     mode_ = mode;
+    pan_ = {};
+    panning_ = false;
     update();
 }
 
@@ -70,30 +75,33 @@ void ScreenStage::setZoom(const qreal zoom) {
     const qreal clamped = std::clamp(zoom, kMinZoom, kMaxZoom);
     if (std::abs(clamped - zoom_) < 0.001) return;
     zoom_ = clamped;
+    clampPan();
     update();
 }
 
-void ScreenStage::resetZoom() { setZoom(1.0); }
+void ScreenStage::resetZoom() {
+    pan_ = {};
+    setZoom(1.0);
+    update();
+}
 
-void ScreenStage::paintEvent(QPaintEvent*) {
-    QPainter painter(this);
-    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform, true);
-
-    const QRectF bounds = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-    QPainterPath clip;
-    clip.addRoundedRect(bounds, kRadius, kRadius);
-    painter.setClipPath(clip);
-    painter.fillPath(clip, QColor(QStringLiteral("#111214")));
-
-    if (image_.isNull()) {
-        painter.setPen(QColor(theme::kMutedDim));
-        painter.drawText(rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap, placeholder_);
-        return;
+void ScreenStage::setPanningEnabled(const bool enabled) {
+    panningEnabled_ = enabled;
+    if (!enabled) {
+        panning_ = false;
+        unsetCursor();
     }
+}
 
+bool ScreenStage::panningEnabled() const { return panningEnabled_; }
+
+QPointF ScreenStage::panOffset() const { return pan_; }
+
+QRectF ScreenStage::scaledRect() const {
+    if (image_.isNull()) return {};
     const qreal ratio = image_.devicePixelRatio() > 0.0 ? image_.devicePixelRatio() : 1.0;
     const QSizeF native(image_.width() / ratio, image_.height() / ratio);
-    if (native.isEmpty()) return;
+    if (native.isEmpty()) return {};
 
     QSizeF target;
     switch (mode_) {
@@ -111,9 +119,36 @@ void ScreenStage::paintEvent(QPaintEvent*) {
         target = native * zoom_;
         break;
     }
+    return QRectF(QPointF((width() - target.width()) / 2.0, (height() - target.height()) / 2.0), target);
+}
 
-    const QRectF targetRect(QPointF((width() - target.width()) / 2.0, (height() - target.height()) / 2.0), target);
-    painter.drawImage(targetRect, image_);
+void ScreenStage::clampPan() {
+    const QRectF scaled = scaledRect();
+    const qreal limitX = std::max(0.0, (scaled.width() - width()) / 2.0);
+    const qreal limitY = std::max(0.0, (scaled.height() - height()) / 2.0);
+    pan_.setX(std::clamp(pan_.x(), -limitX, limitX));
+    pan_.setY(std::clamp(pan_.y(), -limitY, limitY));
+}
+
+void ScreenStage::paintEvent(QPaintEvent*) {
+    QPainter painter(this);
+    painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform, true);
+
+    const QRectF bounds = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    QPainterPath clip;
+    clip.addRoundedRect(bounds, kRadius, kRadius);
+    painter.setClipPath(clip);
+    painter.fillPath(clip, QColor(QStringLiteral("#111214")));
+
+    if (image_.isNull()) {
+        painter.setPen(QColor(theme::kMutedDim));
+        painter.drawText(rect().adjusted(16, 16, -16, -16), Qt::AlignCenter | Qt::TextWordWrap, placeholder_);
+        return;
+    }
+
+    const QRectF target = scaledRect();
+    if (target.isEmpty()) return;
+    painter.drawImage(target.translated(pan_), image_);
 
     // Hairline border keeps the picture delimited on dark backgrounds and gives
     // the picture-in-picture window a visible edge.
@@ -130,6 +165,42 @@ void ScreenStage::mouseDoubleClickEvent(QMouseEvent* event) {
         return;
     }
     QWidget::mouseDoubleClickEvent(event);
+}
+
+void ScreenStage::mousePressEvent(QMouseEvent* event) {
+    const QRectF scaled = scaledRect();
+    const bool overflow = scaled.width() > width() + 1.0 || scaled.height() > height() + 1.0;
+    if (panningEnabled_ && event->button() == Qt::LeftButton && hasFrame() && overflow) {
+        panning_ = true;
+        lastMouse_ = event->position().toPoint();
+        setCursor(Qt::ClosedHandCursor);
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void ScreenStage::mouseMoveEvent(QMouseEvent* event) {
+    if (panning_ && (event->buttons() & Qt::LeftButton)) {
+        const QPoint position = event->position().toPoint();
+        pan_ += QPointF(position - lastMouse_);
+        lastMouse_ = position;
+        clampPan();
+        update();
+        event->accept();
+        return;
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void ScreenStage::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && panning_) {
+        panning_ = false;
+        unsetCursor();
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
 }
 
 void ScreenStage::wheelEvent(QWheelEvent* event) {
@@ -163,6 +234,7 @@ StageWindow::StageWindow(const Role role, QWidget* parent) : QWidget(parent), ro
     layout->setSpacing(0);
     stage_ = new ScreenStage(this);
     stage_->setMode(ScreenStage::Mode::Fit);
+    if (role == Role::Pip) stage_->setPanningEnabled(false);
     layout->addWidget(stage_);
 
     if (role == Role::FullScreen) {
@@ -215,6 +287,23 @@ void StageWindow::keyPressEvent(QKeyEvent* event) {
         dismiss();
         event->accept();
         return;
+    }
+    switch (event->key()) {
+    case Qt::Key_Plus:
+    case Qt::Key_Equal:
+        stage_->setZoom(stage_->zoom() * 1.25);
+        event->accept();
+        return;
+    case Qt::Key_Minus:
+        stage_->setZoom(stage_->zoom() / 1.25);
+        event->accept();
+        return;
+    case Qt::Key_0:
+        stage_->resetZoom();
+        event->accept();
+        return;
+    default:
+        break;
     }
     QWidget::keyPressEvent(event);
 }

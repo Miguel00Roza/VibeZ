@@ -27,6 +27,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -700,11 +701,28 @@ void SettingsDialog::updateTestLevels() {
     if (micTesting_ && micProbe_) {
         const float level = std::clamp(micProbe_->Level(), 0.0F, 1.0F);
         testLevel_->setValue(static_cast<int>(std::lround(level * 100.0F)));
+        // Red meter when the input is close to full scale: the manual gain is
+        // the usual culprit and a clipped voice cannot be fixed after Opus.
+        const bool clipping = level >= 0.98F;
+        if (clipping != micClipping_) {
+            micClipping_ = clipping;
+            testLevel_->setProperty("clipping", clipping);
+            testLevel_->style()->unpolish(testLevel_);
+            testLevel_->style()->polish(testLevel_);
+            testLevel_->setToolTip(clipping ? QStringLiteral("Sinal alto: reduza o ganho do microfone para evitar distorção.")
+                                            : QString());
+        }
         if (testElapsed_.elapsed() >= kMicTestMs) {
             testMicButton_->setChecked(false);
         }
     } else {
         testLevel_->setValue(0);
+        if (micClipping_) {
+            micClipping_ = false;
+            testLevel_->setProperty("clipping", false);
+            testLevel_->style()->unpolish(testLevel_);
+            testLevel_->style()->polish(testLevel_);
+        }
     }
     if (tonePlaying_ && testElapsed_.elapsed() >= kToneMs) {
         tonePlaying_ = false;

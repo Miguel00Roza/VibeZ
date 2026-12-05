@@ -96,6 +96,7 @@ private:
     QCheckBox* voiceActivity_{};
     QSlider* vadThresholdSlider_{};
     QLabel* vadThresholdLabel_{};
+    bool micClipping_{};
 
     QLineEdit* nicknameEdit_{};
     QLineEdit* hostEdit_{};
