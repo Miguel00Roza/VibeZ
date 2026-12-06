@@ -1623,10 +1623,12 @@ void MainWindow::captureScreenFrame() {
     if (h264Sharing_) {
         if (sendH264Frame(image, forceKeyframe_)) {
             forceKeyframe_ = false;
-            // A low-rate JPEG companion keeps the browser viewer and clients
-            // that did not negotiate H.264 current without wasting bandwidth on
-            // a second full-rate stream.
-            const int interval = (std::max)(1, shareFps_ / 2);
+            // The browser viewer only decodes JPEG. Match the configured capture
+            // rate (up to 60 fps); dividing FPS by two here used that value as a
+            // frame count, which accidentally limited common presets to ~2 fps.
+            constexpr int companionFps = 60;
+            const int captureFps = (std::max)(1, shareFps_);
+            const int interval = (captureFps + companionFps - 1) / companionFps;
             if (++companionFrameCounter_ >= interval) {
                 companionFrameCounter_ = 0;
                 sendJpegCompanion(image);
@@ -1748,7 +1750,7 @@ void MainWindow::sendJpegCompanion(const QImage& image) {
     buffer.open(QIODevice::WriteOnly);
     const int quality = (std::max)(30, (std::min)(shareJpegQuality_, 60));
     if (!frame.save(&buffer, "JPG", quality)) return;
-    controller_->sendScreenFrame(jpeg, false, vibez::client::VideoCodec::Jpeg);
+    controller_->sendScreenFrame(jpeg, false, vibez::client::VideoCodec::JpegCompat);
 }
 
 void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& payload, const int codec,
