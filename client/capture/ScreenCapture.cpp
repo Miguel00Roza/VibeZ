@@ -258,6 +258,7 @@ struct FrameState {
     QRect crop;
     std::chrono::steady_clock::time_point lastConverted{};
     int fps = 10;
+    bool captureCursor = true;
 
     mutable std::mutex mutex;
     QImage latest;
@@ -272,6 +273,7 @@ struct ScreenCapture::Impl {
     std::condition_variable stopSignal;
     std::atomic_bool stop{false};
     std::atomic_bool running{false};
+    std::atomic_bool captureCursor{true};
     std::shared_ptr<FrameState> state;
 };
 
@@ -376,6 +378,7 @@ bool ScreenCapture::Start(const Source& source, const int fps, QString& error) {
 
     auto state = std::make_shared<FrameState>();
     state->fps = std::clamp(fps, 1, 60);
+    state->captureCursor = impl_->captureCursor.load();
     if (source.kind == Source::Kind::Region && target.monitor != nullptr) {
         MONITORINFO info{};
         info.cbSize = sizeof(info);
@@ -452,7 +455,7 @@ bool ScreenCapture::Start(const Source& source, const int fps, QString& error) {
                     winrtDevice, directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, initialSize);
                 session = pool.CreateCaptureSession(item);
                 try {
-                    session.IsCursorCaptureEnabled(true);
+                    session.IsCursorCaptureEnabled(state->captureCursor);
                 } catch (...) {
                 }
                 try {
@@ -617,5 +620,11 @@ bool ScreenCapture::takeFailure(QString& reason) {
     reason = state.failure;
     return true;
 }
+
+void ScreenCapture::SetCursorCapture(const bool enabled) {
+    if (impl_) impl_->captureCursor.store(enabled);
+}
+
+bool ScreenCapture::CursorCapture() const { return !impl_ || impl_->captureCursor.load(); }
 
 } // namespace vibez::capture

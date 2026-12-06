@@ -23,7 +23,10 @@ std::uint64_t NowMilliseconds() {
 }
 
 constexpr std::size_t kVideoPayloadBytes = 1200;
-constexpr std::size_t kMaxPendingVideoFrames = 32;
+// Reassembly is bounded by frames *and* bytes: an 8 MiB H.264 keyframe must
+// not let a misbehaving sender pin hundreds of megabytes of partial frames.
+constexpr std::size_t kMaxPendingVideoFrames = 12;
+constexpr std::size_t kMaxPendingVideoBytes = 24 * 1024 * 1024;
 constexpr std::uint64_t kPendingVideoTimeoutMs = 2000;
 // The sender paces video to a target bitrate instead of dumping a whole frame
 // into the socket. This keeps UDP buffers from overflowing and lets audio
@@ -36,6 +39,8 @@ struct ClientSession::Impl {
         std::uint32_t frameId{};
         std::uint16_t fragmentCount{};
         bool keyframe{};
+        bool h264{};
+        bool jpegCompat{};
         std::uint64_t startedMs{};
         std::uint64_t lastMs{};
         std::size_t totalBytes{};
@@ -45,7 +50,8 @@ struct ClientSession::Impl {
     };
 
     struct VideoJob {
-        std::vector<std::uint8_t> jpeg;
+        std::vector<std::uint8_t> payload;
+        VideoCodec codec{VideoCodec::Jpeg};
         bool keyframe{};
     };
 
@@ -68,6 +74,7 @@ struct ClientSession::Impl {
     std::mutex videoMutex;
     std::unordered_map<std::uint64_t, PendingVideoFrame> pendingVideo;
     std::deque<std::uint64_t> pendingOrder;
+    std::size_t pendingVideoBytes{};
     VideoFrameCallback videoCallback;
     audio::BlockingQueue<VideoJob> videoQueue{2};
     std::thread videoThread;
@@ -78,7 +85,10 @@ struct ClientSession::Impl {
     }
 
     void DropPending(const std::uint64_t key) {
-        pendingVideo.erase(key);
+        if (const auto it = pendingVideo.find(key); it != pendingVideo.end()) {
+            pendingVideoBytes -= (std::min)(pendingVideoBytes, it->second.totalBytes);
+            pendingVideo.erase(it);
+        }
         pendingOrder.erase(std::remove(pendingOrder.begin(), pendingOrder.end(), key), pendingOrder.end());
     }
 
@@ -95,14 +105,19 @@ struct ClientSession::Impl {
             std::lock_guard lock(videoMutex);
 
             // Drop stale partial frames so a remote sender cannot grow memory.
-            for (auto it = pendingOrder.begin(); it != pendingOrder.end();) {
-                const auto entry = pendingVideo.find(*it);
+            std::vector<std::uint64_t> stale;
+            for (const auto& staleKey : pendingOrder) {
+                const auto entry = pendingVideo.find(staleKey);
                 if (entry == pendingVideo.end() || now - entry->second.lastMs > kPendingVideoTimeoutMs) {
-                    if (entry != pendingVideo.end()) pendingVideo.erase(entry);
-                    it = pendingOrder.erase(it);
-                } else {
-                    ++it;
+                    stale.push_back(staleKey);
                 }
+            }
+            for (const auto staleKey : stale) DropPending(staleKey);
+            // Recompute the byte counter instead of touching it per entry.
+            pendingVideoBytes = 0;
+            for (const auto& [frameKey, frame] : pendingVideo) {
+                (void)frameKey;
+                pendingVideoBytes += frame.totalBytes;
             }
 
             auto [it, inserted] = pendingVideo.try_emplace(key);
@@ -118,14 +133,16 @@ struct ClientSession::Impl {
                     DropPending(pendingOrder.front());
                 }
             } else if (pending.fragmentCount != packet.fragmentCount) {
-                pendingVideo.erase(it);
-                pendingOrder.erase(std::remove(pendingOrder.begin(), pendingOrder.end(), key), pendingOrder.end());
+                DropPending(key);
                 return;
             }
             pending.lastMs = now;
             pending.keyframe = pending.keyframe || (packet.flags & protocol::kMediaFlagKeyframe) != 0;
+            pending.h264 = pending.h264 || (packet.flags & protocol::kMediaFlagCodecH264) != 0;
+            pending.jpegCompat = pending.jpegCompat || (packet.flags & protocol::kMediaFlagCodecJpegCompat) != 0;
             if (!pending.received[packet.fragmentIndex]) {
                 pending.totalBytes += packet.payload.size();
+                pendingVideoBytes += packet.payload.size();
                 if (pending.totalBytes > protocol::kMaxVideoFrameBytes) {
                     DropPending(key);
                     return;
@@ -134,13 +151,25 @@ struct ClientSession::Impl {
                 pending.received[packet.fragmentIndex] = true;
                 ++pending.receivedCount;
             }
-            if (pending.receivedCount != pending.fragmentCount) return;
+            if (pending.receivedCount != pending.fragmentCount) {
+                // Byte pressure: discard the oldest incomplete frame so a burst
+                // of large keyframes cannot pin the whole budget.
+                while (pendingVideoBytes > kMaxPendingVideoBytes && !pendingOrder.empty() &&
+                       pendingOrder.front() != key) {
+                    DropPending(pendingOrder.front());
+                }
+                return;
+            }
 
             complete.sessionId = packet.sessionId;
             complete.frameId = pending.frameId;
             complete.keyframe = pending.keyframe;
-            complete.jpeg.reserve(pending.totalBytes);
-            for (const auto& fragment : pending.fragments) complete.jpeg.insert(complete.jpeg.end(), fragment.begin(), fragment.end());
+            complete.codec = pending.h264 ? VideoCodec::H264
+                                          : (pending.jpegCompat ? VideoCodec::JpegCompat : VideoCodec::Jpeg);
+            complete.data.reserve(pending.totalBytes);
+            for (const auto& fragment : pending.fragments) {
+                complete.data.insert(complete.data.end(), fragment.begin(), fragment.end());
+            }
 
             // Older frames are useless once a newer one completed, but only
             // within the same sender: different participants share the frame
@@ -150,6 +179,7 @@ struct ClientSession::Impl {
                 const bool sameSender = static_cast<std::uint32_t>(*orderIt >> 32) == complete.sessionId;
                 if (entry != pendingVideo.end() && sameSender && entry->second.frameId <= complete.frameId) {
                     orderIt = pendingOrder.erase(orderIt);
+                    pendingVideoBytes -= (std::min)(pendingVideoBytes, entry->second.totalBytes);
                     pendingVideo.erase(entry);
                 } else {
                     ++orderIt;
@@ -201,23 +231,25 @@ struct ClientSession::Impl {
                 }
                 if (videoStopping.load()) break;
                 UpdateAdaptiveBitrate();
-                if (job.jpeg.empty() || job.jpeg.size() > protocol::kMaxVideoFrameBytes) continue;
+                if (job.payload.empty() || job.payload.size() > protocol::kMaxVideoFrameBytes) continue;
 
-                const auto fragmentCount = (job.jpeg.size() + fragmentBytes - 1) / fragmentBytes;
+                const auto fragmentCount = (job.payload.size() + fragmentBytes - 1) / fragmentBytes;
                 if (fragmentCount == 0 || fragmentCount > protocol::kMaxVideoFragments) continue;
                 const auto frameId = nextVideoFrameId.fetch_add(1);
                 const auto timestamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
-                const auto flags = static_cast<std::uint8_t>(job.keyframe ? protocol::kMediaFlagKeyframe : 0);
+                std::uint8_t flags = job.keyframe ? protocol::kMediaFlagKeyframe : 0;
+                if (job.codec == VideoCodec::H264) flags |= protocol::kMediaFlagCodecH264;
+                if (job.codec == VideoCodec::JpegCompat) flags |= protocol::kMediaFlagCodecJpegCompat;
                 const auto bitrate = std::max(500000.0, EffectiveVideoBitrate());
 
                 auto nextSend = std::chrono::steady_clock::now();
                 for (std::size_t index = 0; index < fragmentCount && !videoStopping.load(); ++index) {
                     const auto offset = index * fragmentBytes;
-                    const auto bytes = std::min(fragmentBytes, job.jpeg.size() - offset);
+                    const auto bytes = std::min(fragmentBytes, job.payload.size() - offset);
                     if (!network.SendVideo(nextVideoSequence.fetch_add(1), timestamp, flags, frameId,
                                            static_cast<std::uint16_t>(index), static_cast<std::uint16_t>(fragmentCount),
-                                           std::span<const std::uint8_t>(job.jpeg.data() + offset, bytes))) {
+                                           std::span<const std::uint8_t>(job.payload.data() + offset, bytes))) {
                         break;
                     }
                     const auto duration = std::chrono::duration<double>(
@@ -403,16 +435,20 @@ bool ClientSession::SetSystemAudioEnabled(const bool enabled, std::string& error
 
 bool ClientSession::SystemAudioEnabled() const noexcept { return impl_->voice.IsSystemAudioEnabled(); }
 
-bool ClientSession::SendVideoFrame(const std::span<const std::uint8_t> jpeg, const bool keyframe) {
-    if (jpeg.empty() || jpeg.size() > protocol::kMaxVideoFrameBytes) return false;
+bool ClientSession::SendVideoFrame(const std::span<const std::uint8_t> payload, const VideoCodec codec,
+                                   const bool keyframe) {
+    if (payload.empty() || payload.size() > protocol::kMaxVideoFrameBytes) return false;
     Impl::VideoJob job;
-    job.jpeg.assign(jpeg.begin(), jpeg.end());
+    job.payload.assign(payload.begin(), payload.end());
+    job.codec = codec;
     job.keyframe = keyframe;
     // A keyframe was explicitly requested (or opens a share); make room so the
     // drop-oldest policy cannot throw it away behind live frames.
     if (keyframe) impl_->videoQueue.Clear();
     return impl_->videoQueue.TryPush(std::move(job));
 }
+
+bool ClientSession::ServerSupportsH264() const noexcept { return impl_->network.ServerSupportsH264(); }
 
 void ClientSession::SetVideoBitrate(const double bitrateBps) noexcept {
     const auto ceiling = bitrateBps > 0.0 ? bitrateBps : kDefaultVideoBitrateBps;

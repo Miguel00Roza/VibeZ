@@ -5,12 +5,16 @@
 #include "client/ui/ChatHistoryStore.hpp"
 #include "client/ui/ScreenStage.hpp"
 #include "client/ui/SettingsStore.hpp"
+#include "client/video/VideoCodec.hpp"
+#include "client/video/VideoRecorder.hpp"
 
 #include <QByteArray>
 #include <QHash>
 #include <QMainWindow>
 #include <QSet>
 #include <QString>
+
+#include <memory>
 
 namespace vibez::ui {
 class ChatInput;
@@ -115,7 +119,12 @@ private:
     void releaseCapture();
     void restartAudio();
     void captureScreenFrame();
-    void onVideoFrameReceived(quint32 senderId, const QByteArray& jpeg);
+    bool sendH264Frame(const QImage& image, bool keyframe);
+    void sendJpegCompanion(const QImage& image);
+    void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
+    void toggleRecording(bool active);
+    void stopRecording(const QString& reason);
+    void writeRecordingFrame(const QImage& image);
 
     // Participant-centric screen viewing: clicking a sharer (or the banner)
     // opens one pop-out window, and only that stream is decoded and drawn.
@@ -264,6 +273,19 @@ private:
     vibez::capture::Source shareSource_;
     QScreen* sharedScreen_{};
     QTimer* shareTimer_{};
+    // H.264 is preferred when the server and the local MFT support it. The
+    // encoder is kept alive across frames so the MFT can use inter-frame
+    // prediction; JPEG remains the fallback and also feeds the web viewer.
+    std::unique_ptr<vibez::video::H264Encoder> h264Encoder_;
+    std::unique_ptr<vibez::video::H264Decoder> h264Decoder_;
+    std::unique_ptr<vibez::video::VideoRecorder> recorder_;
+    qint64 recordingStartMs_{};
+    QString recordingPath_;
+    bool h264Sharing_{};
+    bool h264DecodeBroken_{};
+    qint64 lastH264FrameMs_{};
+    int companionFrameCounter_{};
+    QSize h264EncodeSize_;
     // Announced sharing size, republished to the server after a reconnect.
     quint16 shareWidth_{};
     quint16 shareHeight_{};

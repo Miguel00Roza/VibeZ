@@ -39,6 +39,12 @@ struct VideoSettings {
     int jpegQuality{55};
     int maxWidth{960};
     int bitrateMbps{8};
+    // Prefer H.264 when the local Media Foundation encoder and the server both
+    // support it. Turning it off always shares JPEG, which the web viewer and
+    // older clients can decode.
+    bool preferH264{true};
+    // Include the mouse pointer in the capture. WGC honours this directly.
+    bool captureCursor{true};
     // Windows Graphics Capture reads frames on the GPU. Turning it off forces
     // the GDI path (monitor sharing only), which is slower but works around
     // drivers that misbehave with WGC.

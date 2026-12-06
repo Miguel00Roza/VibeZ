@@ -4,12 +4,15 @@
 
 #include <QCloseEvent>
 #include <QCursor>
+#include <QEvent>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
 #include <QScreen>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -17,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace vibez::ui {
 namespace {
@@ -252,6 +256,139 @@ StageWindow::StageWindow(const Role role, QWidget* parent) : QWidget(parent), ro
     connect(stage_, &ScreenStage::doubleClicked, this, [this] {
         if (role_ == Role::Pip) dismiss();
     });
+
+    setMouseTracking(true);
+    stage_->installEventFilter(this);
+    buildOverlay();
+}
+
+void StageWindow::buildOverlay() {
+    overlay_ = new QWidget(this);
+    overlay_->setObjectName(QStringLiteral("stageOverlay"));
+    overlay_->setAttribute(Qt::WA_StyledBackground, true);
+    overlay_->setStyleSheet(QStringLiteral(
+        "QWidget#stageOverlay { background: rgba(17,18,20,0.86); border-radius: 12px; }"
+        "QWidget#stageOverlay QLabel { color: #e8eaed; }"
+        "QWidget#stageOverlay QPushButton { color: #e8eaed; background: transparent; border: none;"
+        "    padding: 5px 11px; border-radius: 6px; font-weight: 600; }"
+        "QWidget#stageOverlay QPushButton:hover { background: rgba(255,255,255,0.16); }"
+        "QWidget#stageOverlay QPushButton:checked { background: #5865f2; color: #ffffff; }"));
+
+    auto* layout = new QHBoxLayout(overlay_);
+    layout->setContentsMargins(10, 6, 10, 6);
+    layout->setSpacing(4);
+
+    const auto addButton = [this, layout](const QString& text, const QString& tooltip,
+                                          const std::function<void()>& action,
+                                          const bool checkable) {
+        auto* button = new QPushButton(text, overlay_);
+        button->setToolTip(tooltip);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setCheckable(checkable);
+        button->setFocusPolicy(Qt::NoFocus);
+        connect(button, &QPushButton::clicked, this, action);
+        layout->addWidget(button);
+        return button;
+    };
+
+    if (role_ == Role::FullScreen) {
+        fitButton_ = addButton(QStringLiteral("Ajustar"), QStringLiteral("Ajustar à janela (F)"),
+                               [] {}, true);
+        fillButton_ = addButton(QStringLiteral("Preencher"), QStringLiteral("Preencher a janela (M)"),
+                                [] {}, true);
+        actualButton_ = addButton(QStringLiteral("1:1"), QStringLiteral("Tamanho real (1)"),
+                                  [] {}, true);
+        connect(fitButton_, &QPushButton::clicked, this,
+                [this] { setStageMode(ScreenStage::Mode::Fit); });
+        connect(fillButton_, &QPushButton::clicked, this,
+                [this] { setStageMode(ScreenStage::Mode::Fill); });
+        connect(actualButton_, &QPushButton::clicked, this,
+                [this] { setStageMode(ScreenStage::Mode::Actual); });
+        setStageMode(stage_->mode());
+
+        addButton(QStringLiteral("−"), QStringLiteral("Diminuir zoom (−)"), [this] {
+            stage_->setZoom(stage_->zoom() / 1.25);
+            updateZoomLabel();
+        }, false);
+        zoomLabel_ = new QLabel(QStringLiteral("100%"), overlay_);
+        zoomLabel_->setAlignment(Qt::AlignCenter);
+        zoomLabel_->setMinimumWidth(44);
+        layout->addWidget(zoomLabel_);
+        addButton(QStringLiteral("+"), QStringLiteral("Aumentar zoom (+)"), [this] {
+            stage_->setZoom(stage_->zoom() * 1.25);
+            updateZoomLabel();
+        }, false);
+        addButton(QStringLiteral("Sair"), QStringLiteral("Sair da tela cheia (Esc)"),
+                  [this] { dismiss(); }, false);
+    } else {
+        addButton(QStringLiteral("Voltar ao visualizador"),
+                  QStringLiteral("Voltar ao visualizador"), [this] { dismiss(); }, false);
+    }
+
+    overlayTimer_ = new QTimer(this);
+    overlayTimer_->setSingleShot(true);
+    overlayTimer_->setInterval(2600);
+    connect(overlayTimer_, &QTimer::timeout, this, &StageWindow::hideOverlay);
+
+    overlay_->adjustSize();
+    overlay_->hide();
+    overlay_->installEventFilter(this);
+}
+
+void StageWindow::setStageMode(const ScreenStage::Mode mode) {
+    stage_->setMode(mode);
+    if (fitButton_ != nullptr) fitButton_->setChecked(mode == ScreenStage::Mode::Fit);
+    if (fillButton_ != nullptr) fillButton_->setChecked(mode == ScreenStage::Mode::Fill);
+    if (actualButton_ != nullptr) actualButton_->setChecked(mode == ScreenStage::Mode::Actual);
+    updateZoomLabel();
+}
+
+void StageWindow::positionOverlay() {
+    if (overlay_ == nullptr) return;
+    overlay_->adjustSize();
+    const int x = (width() - overlay_->width()) / 2;
+    const int y = height() - overlay_->height() - 26;
+    overlay_->move((std::max)(0, x), (std::max)(0, y));
+}
+
+void StageWindow::showOverlay() {
+    if (overlay_ == nullptr) return;
+    if (!overlay_->isVisible()) {
+        positionOverlay();
+        overlay_->raise();
+        overlay_->show();
+    }
+    if (overlayTimer_ != nullptr) overlayTimer_->start();
+    if (hint_ != nullptr) hint_->hide();
+}
+
+void StageWindow::hideOverlay() {
+    if (overlay_ != nullptr) overlay_->hide();
+}
+
+void StageWindow::updateZoomLabel() {
+    if (zoomLabel_ == nullptr) return;
+    const int percent = static_cast<int>(std::lround(stage_->zoom() * 100.0));
+    zoomLabel_->setText(QStringLiteral("%1%").arg(percent));
+}
+
+bool StageWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == stage_ &&
+        (event->type() == QEvent::MouseMove || event->type() == QEvent::Enter ||
+         event->type() == QEvent::MouseButtonPress)) {
+        showOverlay();
+    } else if (watched == overlay_ && overlayTimer_ != nullptr) {
+        // Keep the toolbar up while the pointer is over it, and give the viewer
+        // the full picture as soon as it leaves.
+        if (event->type() == QEvent::Enter) overlayTimer_->stop();
+        else if (event->type() == QEvent::Leave) overlayTimer_->start();
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void StageWindow::enterEvent(QEnterEvent* event) {
+    showOverlay();
+    QWidget::enterEvent(event);
 }
 
 ScreenStage* StageWindow::stage() const { return stage_; }
@@ -289,17 +426,35 @@ void StageWindow::keyPressEvent(QKeyEvent* event) {
         return;
     }
     switch (event->key()) {
+    case Qt::Key_F:
+        setStageMode(ScreenStage::Mode::Fit);
+        showOverlay();
+        event->accept();
+        return;
+    case Qt::Key_M:
+        setStageMode(ScreenStage::Mode::Fill);
+        showOverlay();
+        event->accept();
+        return;
+    case Qt::Key_1:
+        setStageMode(ScreenStage::Mode::Actual);
+        showOverlay();
+        event->accept();
+        return;
     case Qt::Key_Plus:
     case Qt::Key_Equal:
         stage_->setZoom(stage_->zoom() * 1.25);
+        updateZoomLabel();
         event->accept();
         return;
     case Qt::Key_Minus:
         stage_->setZoom(stage_->zoom() / 1.25);
+        updateZoomLabel();
         event->accept();
         return;
     case Qt::Key_0:
         stage_->resetZoom();
+        updateZoomLabel();
         event->accept();
         return;
     default:
@@ -324,6 +479,7 @@ void StageWindow::mousePressEvent(QMouseEvent* event) {
 }
 
 void StageWindow::mouseMoveEvent(QMouseEvent* event) {
+    showOverlay();
     if (role_ == Role::Pip && dragging_ && (event->buttons() & Qt::LeftButton)) {
         move(event->globalPosition().toPoint() - dragOffset_);
         event->accept();
@@ -339,6 +495,7 @@ void StageWindow::mouseReleaseEvent(QMouseEvent* event) {
 
 void StageWindow::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
+    if (overlay_ != nullptr && overlay_->isVisible()) positionOverlay();
     if (hint_) {
         hint_->move((width() - hint_->width()) / 2, 18);
         hint_->show();

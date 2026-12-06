@@ -41,7 +41,9 @@ public:
     bool setSharing(bool sharing, quint16 width, quint16 height);
     bool setSystemAudioEnabled(bool enabled, QString& error);
     [[nodiscard]] bool systemAudioEnabled() const;
-    bool sendScreenFrame(const QByteArray& jpeg, bool keyframe = false);
+    bool sendScreenFrame(const QByteArray& payload, bool keyframe = false,
+                         vibez::client::VideoCodec codec = vibez::client::VideoCodec::Jpeg);
+    [[nodiscard]] bool serverSupportsH264() const;
     void setVideoBitrate(double bitrateBps);
     // Forces media over the control connection instead of UDP. Useful when a
     // firewall blocks UDP but TCP works.
@@ -93,7 +95,9 @@ signals:
     // The default Windows endpoint changed mid-call and the engine followed it.
     void audioDevicesSwitched();
     void keyframeRequested(quint32 requesterId);
-    void videoFrameReceived(quint32 senderId, const QByteArray& jpeg);
+    void videoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
+    // True when the server accepted H.264 capability negotiation.
+    void videoCodecCapabilityChanged(bool h264);
     void chatMessageReceived(quint32 senderId, const QString& senderName, const QString& text);
     // Someone in the current channel started typing. Cosmetic and ephemeral:
     // the UI keeps it visible for a few seconds and then forgets it.

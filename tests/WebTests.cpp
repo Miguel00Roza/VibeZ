@@ -130,7 +130,7 @@ bool HasAudibleSample(const std::vector<std::int16_t>& samples) {
 
 void PushFrame(ScreenStreamHub& hub, const std::uint32_t session, const std::uint32_t frameId, const bool keyframe,
                const std::vector<std::uint8_t>& jpeg, const std::size_t chunk = 32,
-               const std::vector<std::size_t>* order = nullptr) {
+               const std::vector<std::size_t>* order = nullptr, const std::uint8_t extraFlags = 0) {
     const auto parts = Split(jpeg, chunk);
     std::vector<std::size_t> indices(parts.size());
     for (std::size_t index = 0; index < parts.size(); ++index) indices[index] = index;
@@ -145,7 +145,7 @@ void PushFrame(ScreenStreamHub& hub, const std::uint32_t session, const std::uin
         header.fragmentIndex = static_cast<std::uint16_t>(index);
         header.fragmentCount = static_cast<std::uint16_t>(parts.size());
         header.payloadSize = static_cast<std::uint16_t>(parts[index].size());
-        header.flags = keyframe ? vibez::protocol::kMediaFlagKeyframe : 0;
+        header.flags = static_cast<std::uint8_t>((keyframe ? vibez::protocol::kMediaFlagKeyframe : 0) | extraFlags);
         hub.PushFragment(header, parts[index]);
     }
 }
@@ -319,6 +319,17 @@ void TestReassembly() {
     const std::vector<std::uint8_t> secondPartData{5, 6, 7, 8};
     hostile.PushFragment(narrow, secondPartData);
     CHECK(!hostile.LatestFrame(5).has_value());
+
+    // H.264 access units never reach the JPEG hub; the low-rate companion does.
+    ScreenStreamHub codecs;
+    codecs.SyncSessions({{6, "Dan", 2, "Amigos", true, 640, 480}});
+    const auto h264Bytes = FakeJpeg(120, 41);
+    PushFrame(codecs, 6, 1, true, h264Bytes, 16, nullptr, vibez::protocol::kMediaFlagCodecH264);
+    CHECK(!codecs.LatestFrame(6).has_value());
+    const auto companion = FakeJpeg(80, 51);
+    PushFrame(codecs, 6, 2, false, companion, 16, nullptr, vibez::protocol::kMediaFlagCodecJpegCompat);
+    const auto companionFrame = codecs.LatestFrame(6);
+    CHECK(companionFrame && companionFrame->jpeg && *companionFrame->jpeg == companion);
 
     // Sessions that are not sharing never publish frames.
     ScreenStreamHub muted;

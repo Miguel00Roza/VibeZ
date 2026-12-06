@@ -82,6 +82,12 @@ ScreenViewer::ScreenViewer(QWidget* parent) : QWidget(parent, Qt::Window) {
     actualButton_ = makeModeButton(QStringLiteral("1:1"), QStringLiteral("Tamanho real, sem escala"));
 
     keyframeButton_ = IconButton(QStringLiteral("Pedir um quadro-chave (R)"), icons::Glyph::Camera);
+    recordButton_ = new QPushButton(QStringLiteral("● Gravar"));
+    recordButton_->setObjectName(QStringLiteral("ghostButton"));
+    recordButton_->setCheckable(true);
+    recordButton_->setToolTip(QStringLiteral("Gravar esta transmissão em MP4"));
+    recordButton_->setCursor(Qt::PointingHandCursor);
+    recordButton_->setFixedHeight(26);
     pipButton_ = IconButton(QStringLiteral("Janela flutuante (P)"), icons::Glyph::Pip);
     fullScreenButton_ = IconButton(QStringLiteral("Tela cheia (F11)"), icons::Glyph::Fullscreen);
 
@@ -96,6 +102,7 @@ ScreenViewer::ScreenViewer(QWidget* parent) : QWidget(parent, Qt::Window) {
     barLayout->addWidget(sharerBox_, 0);
     barLayout->addStretch(1);
     barLayout->addWidget(keyframeButton_);
+    barLayout->addWidget(recordButton_);
     barLayout->addWidget(fitButton_);
     barLayout->addWidget(fillButton_);
     barLayout->addWidget(actualButton_);
@@ -142,6 +149,8 @@ ScreenViewer::ScreenViewer(QWidget* parent) : QWidget(parent, Qt::Window) {
     connect(closeButton_, &QPushButton::clicked, this, &QWidget::close);
     connect(keyframeButton_, &QPushButton::clicked, this,
             [this] { emit keyframeRequested(activeId_); });
+    connect(recordButton_, &QPushButton::clicked, this,
+            [this](const bool checked) { emit recordToggled(checked); });
     connect(pipButton_, &QPushButton::clicked, this, &ScreenViewer::pipRequested);
     connect(fullScreenButton_, &QPushButton::clicked, this, &ScreenViewer::fullScreenRequested);
     connect(sharerBox_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
@@ -229,6 +238,17 @@ void ScreenViewer::setPipActive(const bool active) {
     refreshControls();
 }
 
+void ScreenViewer::setRecordingActive(const bool active) {
+    if (recordButton_ == nullptr) return;
+    const QSignalBlocker blocker(recordButton_);
+    recordButton_->setChecked(active);
+    recordButton_->setText(active ? QStringLiteral("■ Parar") : QStringLiteral("● Gravar"));
+    recordButton_->setToolTip(active ? QStringLiteral("Parar a gravação em MP4")
+                                     : QStringLiteral("Gravar esta transmissão em MP4"));
+    recordButton_->setStyleSheet(active ? QStringLiteral("color:#f23f43;font-weight:700;")
+                                        : QString());
+}
+
 void ScreenViewer::refreshControls() {
     const auto mode = stage_->mode();
     fitButton_->setChecked(mode == ScreenStage::Mode::Fit);
@@ -237,6 +257,7 @@ void ScreenViewer::refreshControls() {
 
     const bool live = stage_->hasFrame();
     keyframeButton_->setEnabled(activeId_ != 0);
+    recordButton_->setEnabled(activeId_ != 0 && live);
     pipButton_->setEnabled(activeId_ != 0 && live);
     fullScreenButton_->setEnabled(activeId_ != 0 && live);
     pipButton_->setChecked(pipActive_);

@@ -75,10 +75,12 @@ AppSettings AppSettings::LoadFrom(const QString& path) {
     ini.endGroup();
 
     ini.beginGroup(QStringLiteral("video"));
-    settings.video.fps = ClampInt(ini.value(QStringLiteral("fps"), 10).toInt(), 1, 30, 10);
+    settings.video.fps = ClampInt(ini.value(QStringLiteral("fps"), 10).toInt(), 1, 60, 10);
     settings.video.jpegQuality = ClampInt(ini.value(QStringLiteral("jpegQuality"), 55).toInt(), 10, 95, 55);
     settings.video.maxWidth = ClampInt(ini.value(QStringLiteral("maxWidth"), 960).toInt(), 320, 3840, 960);
     settings.video.bitrateMbps = ClampInt(ini.value(QStringLiteral("bitrateMbps"), 8).toInt(), 1, 50, 8);
+    settings.video.preferH264 = ini.value(QStringLiteral("preferH264"), true).toBool();
+    settings.video.captureCursor = ini.value(QStringLiteral("captureCursor"), true).toBool();
     settings.video.captureGpu = ini.value(QStringLiteral("captureGpu"), true).toBool();
     ini.endGroup();
 
@@ -186,6 +188,8 @@ void AppSettings::SaveTo(const QString& path) const {
     ini.setValue(QStringLiteral("jpegQuality"), video.jpegQuality);
     ini.setValue(QStringLiteral("maxWidth"), video.maxWidth);
     ini.setValue(QStringLiteral("bitrateMbps"), video.bitrateMbps);
+    ini.setValue(QStringLiteral("preferH264"), video.preferH264);
+    ini.setValue(QStringLiteral("captureCursor"), video.captureCursor);
     ini.setValue(QStringLiteral("captureGpu"), video.captureGpu);
     ini.endGroup();
 

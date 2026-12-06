@@ -352,7 +352,11 @@ struct Server::Impl {
             }
             if (header->type == protocol::MediaType::Video) {
                 if (!session.sharing) return;
-                if (web) hub->PushFragment(*header, std::span<const std::uint8_t>(message.payload).subspan(protocol::kMediaHeaderSize));
+                if (web && !header->IsH264()) {
+                    hub->PushFragment(*header, std::span<const std::uint8_t>(message.payload).subspan(protocol::kMediaHeaderSize));
+                }
+                RelayTcpVideo(session, message.payload, header->IsH264(), header->IsJpegCompat());
+                return;
             } else {
                 const bool systemAudio = (header->flags & protocol::kMediaFlagSystemAudio) != 0;
                 if (systemAudio) {
@@ -366,6 +370,28 @@ struct Server::Impl {
             break;
         }
         default: SendError(session, message.requestId, "Message not permitted"); break;
+        }
+    }
+
+    // Video is codec-filtered: H.264 only reaches peers that negotiated it and
+    // the JPEG companion only reaches peers that did not, so no client ever
+    // receives bytes its decoder cannot handle. The browser hub is fed earlier
+    // and never sees H.264.
+    void RelayTcpVideo(const Session& source, const std::vector<std::uint8_t>& payload,
+                       const bool h264, const bool jpegCompat) {
+        if (payload.empty()) return;
+        for (auto& [socket, recipient] : sessions) {
+            if (!recipient.authenticated || recipient.id == source.id || recipient.channel != source.channel) continue;
+            const bool recipientH264 = Supports(recipient, protocol::kCapabilityH264);
+            if (h264 && !recipientH264) continue;
+            if (jpegCompat && recipientH264) continue;
+            if (Supports(recipient, protocol::kCapabilityTcpMedia)) {
+                Send(recipient, ControlType::TcpMedia, 0, payload);
+            } else {
+                net::SendToBytes(udpSocket, payload.data(), payload.size(), 0,
+                                 reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
+                                 net::AddressLength(recipient.udpAddress));
+            }
         }
     }
 
@@ -405,12 +431,27 @@ struct Server::Impl {
         }
     }
 
+    void RelayVideoToChannel(const std::uint8_t* data, const std::size_t size, const std::uint32_t channelId,
+                             const std::uint32_t sourceId, const bool h264, const bool jpegCompat) {
+        for (const auto& [socket, recipient] : sessions) {
+            if (!recipient.authenticated || recipient.id == sourceId || recipient.channel != channelId) continue;
+            const bool recipientH264 = Supports(recipient, protocol::kCapabilityH264);
+            if (h264 && !recipientH264) continue;
+            if (jpegCompat && recipientH264) continue;
+            net::SendToBytes(udpSocket, data, size, 0,
+                             reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
+                             net::AddressLength(recipient.udpAddress));
+        }
+    }
+
     void RelayMedia() {
         std::array<std::uint8_t, protocol::kMaxMediaDatagram> buffer{};
         struct PendingVideo {
             std::vector<std::uint8_t> packet;
             std::uint32_t channel{};
             std::uint32_t source{};
+            bool h264{};
+            bool jpegCompat{};
         };
         std::vector<PendingVideo> videos;
 
@@ -456,11 +497,13 @@ struct Server::Impl {
             if (header->type == protocol::MediaType::Video) {
                 if (!source->second.sharing) continue;
                 // Feed the browser viewer before relaying: the frames are
-                // already here and the hub only keeps the latest one.
-                if (web) hub->PushFragment(*header, packet.subspan(protocol::kMediaHeaderSize));
+                // already here and the hub only keeps the latest one. H.264 is
+                // never published because the web page only decodes JPEG.
+                if (web && !header->IsH264()) hub->PushFragment(*header, packet.subspan(protocol::kMediaHeaderSize));
                 if (videos.size() < kMaxDatagramsPerDrain) {
                     videos.push_back({std::vector<std::uint8_t>(packet.begin(), packet.end()),
-                                      source->second.channel, source->second.id});
+                                      source->second.channel, source->second.id,
+                                      header->IsH264(), header->IsJpegCompat()});
                 }
                 continue;
             }
@@ -479,7 +522,8 @@ struct Server::Impl {
         }
 
         for (const auto& video : videos) {
-            RelayToChannel(video.packet.data(), video.packet.size(), video.channel, video.source);
+            RelayVideoToChannel(video.packet.data(), video.packet.size(), video.channel, video.source,
+                                video.h264, video.jpegCompat);
         }
     }
 };

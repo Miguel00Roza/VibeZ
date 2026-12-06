@@ -161,6 +161,19 @@ if(VIBEZ_BUILD_CLIENT)
     target_link_libraries(vibez_client_core PUBLIC vibez_net vibez_audio)
     target_compile_options(vibez_client_core PRIVATE /W4 /permissive- /Zc:__cplusplus)
 
+    # Media Foundation H.264 encoder/decoder with JPEG fallback. Kept out of the
+    # Qt layer so the codec can be exercised headlessly by the tests and by the
+    # console client.
+    add_library(vibez_video
+        client/video/VideoCodec.cpp
+        client/video/VideoCodec.hpp
+        client/video/VideoRecorder.cpp
+        client/video/VideoRecorder.hpp
+    )
+    target_include_directories(vibez_video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(vibez_video PUBLIC mfplat mfuuid mfreadwrite ole32)
+    target_compile_options(vibez_video PRIVATE /W4 /permissive- /Zc:__cplusplus)
+
     # Update manifest parsing, version comparison, signature verification and
     # the HTTPS downloader. Kept separate from vibez_ui so the logic is testable
     # without building the whole GUI.
@@ -201,6 +214,10 @@ if(VIBEZ_BUILD_CLIENT)
         client/ui/ScreenStage.hpp
         client/ui/ScreenViewer.cpp
         client/ui/ScreenViewer.hpp
+        client/ui/RegionSelector.cpp
+        client/ui/RegionSelector.hpp
+        client/ui/ShareDialog.cpp
+        client/ui/ShareDialog.hpp
         client/ui/SettingsStore.cpp
         client/ui/SettingsStore.hpp
         client/ui/SettingsDialog.cpp
@@ -213,7 +230,7 @@ if(VIBEZ_BUILD_CLIENT)
         client/ui/ChatInput.hpp
     )
     target_include_directories(vibez_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(vibez_ui PUBLIC vibez_client_core vibez_update Qt6::Widgets d3d11 dwmapi windowsapp)
+    target_link_libraries(vibez_ui PUBLIC vibez_client_core vibez_video vibez_update Qt6::Widgets d3d11 dwmapi windowsapp)
     target_compile_options(vibez_ui PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
 
     # The console client is kept for scripting and headless tests.
@@ -391,6 +408,14 @@ if(BUILD_TESTING)
         copy_opus_runtime(vibez_audio_tests)
         add_test(NAME vibez_audio_tests COMMAND vibez_audio_tests)
 
+        # Media Foundation H.264 round-trip. Skips (but passes) on machines
+        # without an encoder MFT so the suite stays usable in CI containers.
+        add_executable(vibez_video_codec_tests tests/VideoCodecTests.cpp)
+        target_link_libraries(vibez_video_codec_tests PRIVATE vibez_video)
+        target_compile_options(vibez_video_codec_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
+        add_test(NAME vibez_video_codec_tests COMMAND vibez_video_codec_tests)
+        set_tests_properties(vibez_video_codec_tests PROPERTIES TIMEOUT 120)
+
         add_executable(vibez_audio_device_tests tests/AudioDeviceTests.cpp)
         target_link_libraries(vibez_audio_device_tests PRIVATE vibez_audio)
         target_compile_options(vibez_audio_device_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
@@ -412,9 +437,13 @@ if(BUILD_TESTING)
             client/ui/ChatHistoryStore.hpp
             client/ui/ChatRender.cpp
             client/ui/ChatRender.hpp
+            client/ui/Theme.cpp
+            client/ui/Theme.hpp
+            client/ui/SettingsStore.cpp
+            client/ui/SettingsStore.hpp
         )
         target_include_directories(vibez_chat_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-        target_link_libraries(vibez_chat_tests PRIVATE Qt6::Core)
+        target_link_libraries(vibez_chat_tests PRIVATE Qt6::Widgets)
         target_compile_options(vibez_chat_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
         add_test(NAME vibez_chat_tests COMMAND vibez_chat_tests)
 
@@ -432,7 +461,7 @@ if(BUILD_TESTING)
 
         add_executable(vibez_settings_tests tests/SettingsTests.cpp client/ui/SettingsStore.cpp client/ui/SettingsStore.hpp)
         target_include_directories(vibez_settings_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-        target_link_libraries(vibez_settings_tests PRIVATE Qt6::Core)
+        target_link_libraries(vibez_settings_tests PRIVATE Qt6::Core Qt6::Gui)
         target_compile_options(vibez_settings_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
         add_test(NAME vibez_settings_tests COMMAND vibez_settings_tests)
 

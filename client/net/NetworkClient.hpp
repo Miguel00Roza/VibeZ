@@ -116,6 +116,10 @@ public:
     // fallback when the UDP path is still unverified).
     void SetForceTcpMedia(bool force);
     [[nodiscard]] bool ForceTcpMedia() const noexcept;
+    // True only after the server advertised H.264 in HelloAccepted. Media must
+    // stay on JPEG when either side lacks the capability.
+    [[nodiscard]] bool ServerSupportsH264() const noexcept;
+    [[nodiscard]] std::uint16_t NegotiatedVersion() const noexcept;
     [[nodiscard]] NetworkSummary Snapshot() const;
 
     [[nodiscard]] std::optional<NetworkEvent> TryPopEvent();

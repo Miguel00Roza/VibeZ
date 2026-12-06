@@ -1190,6 +1190,13 @@ void NetworkClient::SetForceTcpMedia(const bool force) {
 
 bool NetworkClient::ForceTcpMedia() const noexcept { return impl_->forceTcpMedia.load(); }
 
+bool NetworkClient::ServerSupportsH264() const noexcept {
+    return impl_->negotiatedVersion.load() >= 5 &&
+           (impl_->serverCapabilities.load() & protocol::kCapabilityH264) != 0;
+}
+
+std::uint16_t NetworkClient::NegotiatedVersion() const noexcept { return impl_->negotiatedVersion.load(); }
+
 NetworkSummary NetworkClient::Snapshot() const {
     NetworkSummary summary;
     summary.running = impl_->running.load();

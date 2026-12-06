@@ -24,7 +24,9 @@ bool IsValidMediaHeader(const MediaHeader& header) {
         return header.flags == 0 && header.payloadSize == 0 && header.fragmentCount == 1 &&
                header.fragmentIndex == 0 && header.frameId == 0;
     }
-    if ((header.flags & static_cast<std::uint8_t>(~kMediaFlagKeyframe)) != 0) return false;
+    if ((header.flags & static_cast<std::uint8_t>(~kMediaFlagVideoMask)) != 0) return false;
+    // H.264 and the JPEG companion are mutually exclusive codecs.
+    if ((header.flags & kMediaFlagCodecH264) != 0 && (header.flags & kMediaFlagCodecJpegCompat) != 0) return false;
     return header.frameId != 0;
 }
 } // namespace

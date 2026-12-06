@@ -26,12 +26,17 @@ struct ClientSessionConfig {
     bool enableAudio{true};
 };
 
-// A complete JPEG screen frame reconstructed from UDP fragments.
+enum class VideoCodec { Jpeg, H264, JpegCompat };
+
+// A complete screen frame reconstructed from UDP/TCP media fragments. The
+// bytes are either a JPEG image or one H.264 Annex-B access unit, depending on
+// codec; decoding happens in the UI layer so the network worker never blocks.
 struct VideoFrame {
     std::uint32_t sessionId{};
     std::uint32_t frameId{};
     bool keyframe{};
-    std::vector<std::uint8_t> jpeg;
+    VideoCodec codec{VideoCodec::Jpeg};
+    std::vector<std::uint8_t> data;
 };
 
 // Shared core used by both the console client and (later) the Qt UI. It owns
@@ -81,9 +86,14 @@ public:
     bool SetSharing(bool sharing, std::uint16_t width, std::uint16_t height);
     bool SetSystemAudioEnabled(bool enabled, std::string& error);
     [[nodiscard]] bool SystemAudioEnabled() const noexcept;
-    // Splits a JPEG frame into MTU-safe UDP packets.  The caller owns capture
-    // and encoding; this core only transports and reconstructs frames.
-    bool SendVideoFrame(std::span<const std::uint8_t> jpeg, bool keyframe = true);
+    // Splits an encoded screen frame into MTU-safe packets. The caller owns
+    // capture and encoding; this core only transports and reconstructs frames.
+    // H.264 access units use VideoCodec::H264; anything else is treated as JPEG.
+    bool SendVideoFrame(std::span<const std::uint8_t> payload, VideoCodec codec = VideoCodec::Jpeg,
+                        bool keyframe = true);
+    // True when the connected server accepted the H.264 capability. Both sides
+    // must advertise it: an old server relays only JPEG.
+    [[nodiscard]] bool ServerSupportsH264() const noexcept;
     // Paces outgoing video to this bitrate. The UI uses the same value to bound
     // each JPEG so the sender queue never has to drop frames.
     void SetVideoBitrate(double bitrateBps) noexcept;

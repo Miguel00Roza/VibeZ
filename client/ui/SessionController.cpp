@@ -51,8 +51,10 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
     session->SetDeafened(deafened_);
     session->SetVideoFrameCallback([this](const vibez::client::VideoFrame& frame) {
         emit videoFrameReceived(frame.sessionId,
-                                QByteArray(reinterpret_cast<const char*>(frame.jpeg.data()),
-                                           static_cast<qsizetype>(frame.jpeg.size())));
+                                QByteArray(reinterpret_cast<const char*>(frame.data.data()),
+                                           static_cast<qsizetype>(frame.data.size())),
+                                static_cast<int>(frame.codec),
+                                frame.keyframe);
     });
 
     session_ = std::move(session);
@@ -135,13 +137,16 @@ bool SessionController::setSystemAudioEnabled(const bool enabled, QString& error
 
 bool SessionController::systemAudioEnabled() const { return session_ && session_->SystemAudioEnabled(); }
 
-bool SessionController::sendScreenFrame(const QByteArray& jpeg, const bool keyframe) {
-    if (!session_ || jpeg.isEmpty()) return false;
+bool SessionController::sendScreenFrame(const QByteArray& payload, const bool keyframe,
+                                        const vibez::client::VideoCodec codec) {
+    if (!session_ || payload.isEmpty()) return false;
     return session_->SendVideoFrame(
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(jpeg.constData()),
-                                      static_cast<std::size_t>(jpeg.size())),
-        keyframe);
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(payload.constData()),
+                                      static_cast<std::size_t>(payload.size())),
+        codec, keyframe);
 }
+
+bool SessionController::serverSupportsH264() const { return session_ && session_->ServerSupportsH264(); }
 
 void SessionController::setVideoBitrate(const double bitrateBps) {
     videoBitrateBps_ = bitrateBps;

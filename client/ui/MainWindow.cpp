@@ -7,6 +7,7 @@
 #include "client/ui/PresenceDiff.hpp"
 #include "client/ui/ScreenStage.hpp"
 #include "client/ui/ScreenViewer.hpp"
+#include "client/ui/ShareDialog.hpp"
 #include "client/ui/SessionController.hpp"
 #include "client/ui/SettingsDialog.hpp"
 #include "client/ui/Theme.hpp"
@@ -34,6 +35,8 @@
 #include <QFrame>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
@@ -58,6 +61,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyle>
 #include <QStringList>
@@ -1441,94 +1445,28 @@ void MainWindow::toggleSharing(const bool sharing) {
     }
 
     if (sharing) {
-        QDialog settings(this);
-        settings.setWindowTitle(QStringLiteral("Configurações do compartilhamento"));
-        auto* form = new QFormLayout(&settings);
-        auto* fps = new QComboBox(&settings);
-        for (const int value : {5, 10, 15, 20, 30, 60}) fps->addItem(QStringLiteral("%1 FPS").arg(value), value);
-        fps->setCurrentIndex(fps->findData(shareFps_));
-        auto* quality = new QComboBox(&settings);
-        quality->addItem(QStringLiteral("Baixa — mais leve"), 35);
-        quality->addItem(QStringLiteral("Média — recomendada"), 55);
-        quality->addItem(QStringLiteral("Alta"), 75);
-        quality->addItem(QStringLiteral("Muito alta"), 90);
-        quality->setCurrentIndex(quality->findData(shareJpegQuality_));
-        auto* resolution = new QComboBox(&settings);
-        resolution->addItem(QStringLiteral("640 px — economia de dados"), 640);
-        resolution->addItem(QStringLiteral("960 px — recomendada"), 960);
-        resolution->addItem(QStringLiteral("1280 px — alta definição"), 1280);
-        resolution->addItem(QStringLiteral("1920 px — 1080p"), 1920);
-        resolution->addItem(QStringLiteral("Nativa — resolução do monitor"), 0);
-        resolution->setCurrentIndex(resolution->findData(shareMaxWidth_));
-        auto* bitrate = new QComboBox(&settings);
-        bitrate->addItem(QStringLiteral("4 Mbps — internet"), 4);
-        bitrate->addItem(QStringLiteral("8 Mbps — recomendada (LAN)"), 8);
-        bitrate->addItem(QStringLiteral("12 Mbps — alta qualidade"), 12);
-        bitrate->addItem(QStringLiteral("20 Mbps — rede local rápida"), 20);
-        bitrate->setCurrentIndex(bitrate->findData(shareBitrateMbps_));
-        // Source picker: monitors first (the usual case), then the visible
-        // windows. The list is a snapshot taken while the dialog opens; a window
-        // that closes later ends the share with a clear message.
-        QVector<vibez::capture::Source> sources;
-        QStringList sourceLabels;
-        for (const auto& monitor : vibez::capture::ListMonitors()) {
-            vibez::capture::Source source;
-            source.kind = vibez::capture::Source::Kind::Monitor;
-            source.monitorIndex = monitor.index;
-            sources.append(source);
-            sourceLabels.append(monitor.label);
-        }
-        for (const auto& window : vibez::capture::ListWindows()) {
-            if (sourceLabels.size() >= 64) break;
-            vibez::capture::Source source;
-            source.kind = vibez::capture::Source::Kind::Window;
-            source.window = window.handle;
-            sources.append(source);
-            sourceLabels.append(window.process.isEmpty()
-                                   ? QStringLiteral("Janela — %1").arg(window.title)
-                                   : QStringLiteral("Janela — %1 (%2)").arg(window.title, window.process));
-        }
-        auto* sourceBox = new QComboBox(&settings);
-        sourceBox->addItems(sourceLabels);
-        if (!sources.isEmpty()) {
-            // Preselect the same monitor the user shared last time.
-            for (int index = 0; index < sources.size(); ++index) {
-                const auto& source = sources.at(index);
-                if (source.kind != shareSource_.kind) continue;
-                if (source.kind == vibez::capture::Source::Kind::Monitor &&
-                    source.monitorIndex == shareSource_.monitorIndex) {
-                    sourceBox->setCurrentIndex(index);
-                    break;
-                }
-                if (source.kind == vibez::capture::Source::Kind::Window &&
-                    source.window == shareSource_.window) {
-                    sourceBox->setCurrentIndex(index);
-                    break;
-                }
-            }
-        }
-        auto* systemAudio = new QCheckBox(QStringLiteral("Compartilhar o som do computador"), &settings);
-        systemAudio->setChecked(shareSystemAudio_);
-        form->addRow(QStringLiteral("Fonte:"), sourceBox);
-        form->addRow(QStringLiteral("Fluidez:"), fps);
-        form->addRow(QStringLiteral("Qualidade:"), quality);
-        form->addRow(QStringLiteral("Resolução máxima:"), resolution);
-        form->addRow(QStringLiteral("Banda do vídeo:"), bitrate);
-        form->addRow(QString(), systemAudio);
-        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &settings);
-        form->addRow(buttons);
-        connect(buttons, &QDialogButtonBox::accepted, &settings, &QDialog::accept);
-        connect(buttons, &QDialogButtonBox::rejected, &settings, &QDialog::reject);
-        if (settings.exec() != QDialog::Accepted) {
+        vibez::ui::ShareDialog dialog(settings_, shareSource_, vibez::video::H264Encoder::Available(),
+                                      controller_->serverSupportsH264(), this);
+        if (dialog.exec() != QDialog::Accepted) {
             const QSignalBlocker blocker(shareButton_);
             shareButton_->setChecked(false);
             return;
         }
-        shareFps_ = fps->currentData().toInt();
-        shareJpegQuality_ = quality->currentData().toInt();
-        shareMaxWidth_ = resolution->currentData().toInt();
-        shareBitrateMbps_ = bitrate->currentData().toInt();
-        shareSystemAudio_ = systemAudio->isChecked();
+        if (!dialog.hasSource()) {
+            appendLog(QStringLiteral("Nenhuma fonte disponível para compartilhar."));
+            const QSignalBlocker blocker(shareButton_);
+            shareButton_->setChecked(false);
+            return;
+        }
+        shareSource_ = dialog.source();
+        shareFps_ = dialog.fps();
+        shareJpegQuality_ = dialog.jpegQuality();
+        shareMaxWidth_ = dialog.maxWidth();
+        shareBitrateMbps_ = dialog.bitrateMbps();
+        shareSystemAudio_ = dialog.shareSystemAudio();
+        settings_.video.preferH264 = dialog.preferH264();
+        settings_.video.captureCursor = dialog.captureCursor();
+        dialog.releasePreview();
         controller_->setVideoBitrate(shareBitrateMbps_ * 1000000.0);
         // Remember the per-share choices as the new defaults.
         settings_.video.fps = shareFps_;
@@ -1539,14 +1477,15 @@ void MainWindow::toggleSharing(const bool sharing) {
         settings_.Save();
         shareEncodeScale_ = 1.0;
         shareFrameBytes_ = 0;
-
-        if (sources.isEmpty() || sourceBox->currentIndex() < 0) {
-            appendLog(QStringLiteral("Nenhuma fonte disponível para compartilhar."));
-            const QSignalBlocker blocker(shareButton_);
-            shareButton_->setChecked(false);
-            return;
-        }
-        shareSource_ = sources.value(sourceBox->currentIndex());
+        companionFrameCounter_ = 0;
+        h264DecodeBroken_ = false;
+        h264EncodeSize_ = {};
+        h264Encoder_.reset();
+        screenCapture_.SetCursorCapture(settings_.video.captureCursor);
+        // H.264 needs an encoder MFT on this machine and a server that accepted
+        // the capability. Otherwise the share silently stays on JPEG.
+        h264Sharing_ = settings_.video.preferH264 && vibez::video::H264Encoder::Available() &&
+                       controller_->serverSupportsH264();
         sharedScreen_ = nullptr;
 
         QString captureError;
@@ -1590,7 +1529,8 @@ void MainWindow::toggleSharing(const bool sharing) {
                                        : QStringLiteral("aceleração de hardware desativada nas configurações");
             appendLog(QStringLiteral("Captura pela tela %1 (GDI); %2.").arg(screen->name(), reason));
         } else {
-            appendLog(QStringLiteral("Não foi possível capturar essa janela: %1").arg(captureError));
+            appendLog(QStringLiteral("Não foi possível capturar %1: %2")
+                          .arg(vibez::capture::DescribeSource(shareSource_), captureError));
             const QSignalBlocker blocker(shareButton_);
             shareButton_->setChecked(false);
             return;
@@ -1620,12 +1560,16 @@ void MainWindow::toggleSharing(const bool sharing) {
         shareWidth_ = static_cast<quint16>(size.width());
         shareHeight_ = static_cast<quint16>(size.height());
         shareTimer_->start(std::max(1, 1000 / std::max(1, shareFps_)));
-        appendLog(QStringLiteral("Transmitindo em %1×%2 a %3 FPS.")
+        appendLog(QStringLiteral("Transmitindo em %1×%2 a %3 FPS (%4).")
                       .arg(size.width())
                       .arg(size.height())
-                      .arg(shareFps_));
+                      .arg(shareFps_)
+                      .arg(h264Sharing_ ? QStringLiteral("H.264") : QStringLiteral("JPEG")));
     } else {
         releaseCapture();
+        h264Sharing_ = false;
+        h264Encoder_.reset();
+        h264EncodeSize_ = {};
         shareWidth_ = 0;
         shareHeight_ = 0;
         QString ignored;
@@ -1672,6 +1616,27 @@ void MainWindow::captureScreenFrame() {
     }
     if (shareMaxWidth_ > 0 && image.width() > shareMaxWidth_) {
         image = image.scaledToWidth(shareMaxWidth_, Qt::SmoothTransformation);
+    }
+    if (image.isNull()) return;
+    if (image.format() != QImage::Format_ARGB32) image = image.convertToFormat(QImage::Format_ARGB32);
+
+    if (h264Sharing_) {
+        if (sendH264Frame(image, forceKeyframe_)) {
+            forceKeyframe_ = false;
+            // A low-rate JPEG companion keeps the browser viewer and clients
+            // that did not negotiate H.264 current without wasting bandwidth on
+            // a second full-rate stream.
+            const int interval = (std::max)(1, shareFps_ / 2);
+            if (++companionFrameCounter_ >= interval) {
+                companionFrameCounter_ = 0;
+                sendJpegCompanion(image);
+            }
+            return;
+        }
+        h264Sharing_ = false;
+        h264Encoder_.reset();
+        h264EncodeSize_ = {};
+        appendLog(QStringLiteral("Encoder H.264 indisponível; continuando em JPEG."));
     }
 
     const auto fps = shareFps_ > 0 ? shareFps_ : 10;
@@ -1728,23 +1693,221 @@ void MainWindow::captureScreenFrame() {
     if (controller_->sendScreenFrame(jpeg, keyframe)) forceKeyframe_ = false;
 }
 
-void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& jpeg) {
+bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe) {
+    if (image.isNull()) return true;
+    // H.264 needs even dimensions; the capture size is only cropped by at most
+    // one pixel, which is invisible and keeps the encoder happy.
+    const int width = image.width() - (image.width() % 2);
+    const int height = image.height() - (image.height() % 2);
+    if (width < 16 || height < 16) return false;
+
+    const int fps = (std::max)(1, shareFps_);
+    const int bitrate = (std::max)(500000, shareBitrateMbps_ * 1000000);
+    const QSize size(width, height);
+    if (!h264Encoder_ || h264EncodeSize_ != size) {
+        h264Encoder_ = std::make_unique<vibez::video::H264Encoder>();
+        if (!h264Encoder_->Initialize(width, height, fps, bitrate)) return false;
+        h264EncodeSize_ = size;
+        h264Encoder_->RequestKeyframe();
+    } else if (keyframe) {
+        h264Encoder_->RequestKeyframe();
+    } else {
+        h264Encoder_->SetBitrate(bitrate);
+    }
+
+    QImage frame = image;
+    if (frame.width() != width || frame.height() != height) {
+        frame = frame.copy(0, 0, width, height);
+    }
+    std::vector<std::uint8_t> nv12;
+    vibez::video::BgraToNv12(frame.constBits(), width, height, frame.bytesPerLine(), nv12);
+
+    vibez::video::EncodedFrame encoded;
+    if (!h264Encoder_->Encode(nv12.data(), width, encoded)) return false;
+    if (encoded.data.empty()) return true; // buffered by the encoder; wait one tick
+
+    const QByteArray payload(reinterpret_cast<const char*>(encoded.data.data()),
+                             static_cast<qsizetype>(encoded.data.size()));
+    if (!controller_->sendScreenFrame(payload, encoded.keyframe || keyframe,
+                                      vibez::client::VideoCodec::H264)) {
+        return false;
+    }
+    shareFrameBytes_ = payload.size();
+    return true;
+}
+
+void MainWindow::sendJpegCompanion(const QImage& image) {
+    if (image.isNull()) return;
+    // The companion only has to keep the browser and legacy clients readable,
+    // so it stays small and cheap. H.264 viewers ignore it.
+    const int maxWidth = (std::max)(320, (std::min)(shareMaxWidth_ > 0 ? shareMaxWidth_ : 960, 960));
+    QImage frame = image;
+    if (frame.width() > maxWidth) frame = frame.scaledToWidth(maxWidth, Qt::FastTransformation);
+    QByteArray jpeg;
+    QBuffer buffer(&jpeg);
+    buffer.open(QIODevice::WriteOnly);
+    const int quality = (std::max)(30, (std::min)(shareJpegQuality_, 60));
+    if (!frame.save(&buffer, "JPG", quality)) return;
+    controller_->sendScreenFrame(jpeg, false, vibez::client::VideoCodec::Jpeg);
+}
+
+void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& payload, const int codec,
+                                      const bool /*keyframe*/) {
     // Only the stream the user chose is decoded and painted. Other senders are
     // ignored until a participant card or the banner opens their viewer, which
     // keeps the client cheap when several people share at once.
     if (!streamViewer_ || senderId == 0 || senderId != viewingUserId_) return;
 
+    const bool h264 = codec == static_cast<int>(vibez::client::VideoCodec::H264);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
     QImage image;
-    if (!image.loadFromData(jpeg, "JPG")) return;
+    if (h264) {
+        if (h264DecodeBroken_) return;
+        if (!h264Decoder_) h264Decoder_ = std::make_unique<vibez::video::H264Decoder>();
+        int width = 0;
+        int height = 0;
+        for (const auto& user : controller_->users()) {
+            if (user.id == senderId) {
+                width = static_cast<int>(user.shareWidth);
+                height = static_cast<int>(user.shareHeight);
+                break;
+            }
+        }
+        if (width > 0 && height > 0) h264Decoder_->SetStreamSize(width, height);
+        vibez::video::DecodedFrame decoded;
+        if (!h264Decoder_->Decode(reinterpret_cast<const std::uint8_t*>(payload.constData()),
+                                  static_cast<std::size_t>(payload.size()), decoded)) {
+            // Wait for the next keyframe instead of tearing the viewer down;
+            // a single lost reference frame is normal on UDP. Let the JPEG
+            // companion cover the gap until the encoder answers.
+            lastH264FrameMs_ = 0;
+            controller_->requestKeyframe(senderId);
+            return;
+        }
+        image = QImage(decoded.bgra.data(), decoded.width, decoded.height, decoded.width * 4,
+                       QImage::Format_ARGB32)
+                    .copy();
+        if (image.isNull()) {
+            h264DecodeBroken_ = true;
+            lastH264FrameMs_ = 0;
+            appendLog(QStringLiteral("Falha ao decodificar o vídeo H.264; usando o quadro JPEG."));
+            return;
+        }
+        lastH264FrameMs_ = now;
+    } else {
+        // A modern sender also emits a low-rate JPEG companion. Ignore it while
+        // H.264 decodes; it is only the fallback for lossy paths.
+        if (!h264DecodeBroken_ && lastH264FrameMs_ > 0 && now - lastH264FrameMs_ < 1500) return;
+        if (!image.loadFromData(payload, "JPG")) return;
+    }
 
     // Keep the native image: ScreenStage scales while painting, so full screen
     // and window resizes never resample an already-shrunk frame.
     streamViewer_->setFrame(image);
     pushViewerFrame();
+    writeRecordingFrame(image);
+}
+
+void MainWindow::toggleRecording(const bool active) {
+    if (!active) {
+        stopRecording(QString());
+        return;
+    }
+    if (!streamViewer_ || !streamViewer_->hasFrame()) {
+        if (streamViewer_) streamViewer_->setRecordingActive(false);
+        return;
+    }
+    const QImage source = streamViewer_->stage()->frame();
+    if (source.isNull()) {
+        streamViewer_->setRecordingActive(false);
+        return;
+    }
+    // H.264 needs even dimensions; the odd row/column is invisible.
+    const int width = source.width() & ~1;
+    const int height = source.height() & ~1;
+    if (width < 16 || height < 16) {
+        appendLog(QStringLiteral("A transmissão é pequena demais para gravar."));
+        streamViewer_->setRecordingActive(false);
+        return;
+    }
+
+    QString directory = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    if (directory.isEmpty()) directory = QDir::homePath();
+    QDir().mkpath(directory);
+    const QString suggested = QDir(directory).filePath(
+        QStringLiteral("VibeZ-%1.mp4").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+    QString path = QFileDialog::getSaveFileName(this, QStringLiteral("Salvar gravação"), suggested,
+                                                QStringLiteral("Vídeo MP4 (*.mp4)"));
+    if (path.isEmpty()) {
+        streamViewer_->setRecordingActive(false);
+        return;
+    }
+    if (!path.endsWith(QStringLiteral(".mp4"), Qt::CaseInsensitive)) path += QStringLiteral(".mp4");
+
+    auto recorder = std::make_unique<vibez::video::VideoRecorder>();
+    std::string error;
+    // The Sink Writer runs on a fixed 30 fps clock; the viewer renders whatever
+    // the sender produces, which is close enough for a local recording.
+    if (!recorder->Start(path.toStdWString(), width, height, 30, 8000000, error)) {
+        appendLog(QStringLiteral("Não foi possível gravar: %1").arg(QString::fromStdString(error)));
+        streamViewer_->setRecordingActive(false);
+        return;
+    }
+    recorder_ = std::move(recorder);
+    recordingStartMs_ = QDateTime::currentMSecsSinceEpoch();
+    recordingPath_ = path;
+    streamViewer_->setRecordingActive(true);
+    appendLog(QStringLiteral("Gravando a transmissão em %1 (MP4, H.264).")
+                  .arg(QDir::toNativeSeparators(path)));
+}
+
+void MainWindow::writeRecordingFrame(const QImage& image) {
+    if (!recorder_ || !recorder_->Active() || image.isNull()) return;
+    if (image.width() < recorder_->width() || image.height() < recorder_->height() ||
+        image.width() > recorder_->width() + 2 || image.height() > recorder_->height() + 2) {
+        stopRecording(QStringLiteral("a resolução da transmissão mudou"));
+        return;
+    }
+    QImage frame = image;
+    if (frame.width() != recorder_->width() || frame.height() != recorder_->height()) {
+        frame = frame.copy(0, 0, recorder_->width(), recorder_->height());
+    }
+    if (frame.format() != QImage::Format_ARGB32 && frame.format() != QImage::Format_RGB32) {
+        frame = frame.convertToFormat(QImage::Format_ARGB32);
+    }
+    const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - recordingStartMs_;
+    if (!recorder_->WriteFrame(frame.constBits(), frame.bytesPerLine(), elapsed)) {
+        const QString error = QString::fromStdString(recorder_->LastError());
+        stopRecording(QStringLiteral("falha ao gravar o quadro: %1").arg(error));
+    }
+}
+
+void MainWindow::stopRecording(const QString& reason) {
+    const QString path = recordingPath_;
+    recordingPath_.clear();
+    recordingStartMs_ = 0;
+    if (recorder_) {
+        const bool wasActive = recorder_->Active();
+        recorder_->Stop();
+        recorder_.reset();
+        if (wasActive && !path.isEmpty()) {
+            if (reason.isEmpty()) {
+                appendLog(QStringLiteral("Gravação salva em %1.").arg(QDir::toNativeSeparators(path)));
+            } else {
+                appendLog(QStringLiteral("Gravação encerrada (%1): %2.")
+                              .arg(reason, QDir::toNativeSeparators(path)));
+            }
+        }
+    }
+    if (streamViewer_) streamViewer_->setRecordingActive(false);
 }
 
 void MainWindow::openStreamViewer(const quint32 userId) {
     if (userId == 0 || userId == controller_->sessionId()) return;
+
+    if (streamViewer_ && viewingUserId_ != userId) {
+        stopRecording(QStringLiteral("outra transmissão foi aberta"));
+    }
 
     const auto& users = controller_->users();
     const auto found = std::find_if(users.begin(), users.end(),
@@ -1783,9 +1946,14 @@ void MainWindow::openStreamViewer(const quint32 userId) {
         connect(streamViewer_, &vibez::ui::ScreenViewer::fullScreenRequested, this,
                 &MainWindow::toggleStageFullScreen);
         connect(streamViewer_, &vibez::ui::ScreenViewer::pipRequested, this, &MainWindow::toggleStagePip);
+        connect(streamViewer_, &vibez::ui::ScreenViewer::recordToggled, this,
+                &MainWindow::toggleRecording);
     }
 
     viewingUserId_ = userId;
+    h264DecodeBroken_ = false;
+    lastH264FrameMs_ = 0;
+    if (h264Decoder_) h264Decoder_->Reset();
     streamViewer_->setSharers(SharingParticipants(users, controller_->sessionId()), userId);
     streamViewer_->setActive(userId, name);
     streamViewer_->setScreenVolume(userScreenVolumes_.value(userId, 100));
@@ -1808,6 +1976,7 @@ void MainWindow::openStreamViewer(const quint32 userId) {
 }
 
 void MainWindow::closeStreamViewer() {
+    stopRecording(QString());
     if (streamViewer_) {
         vibez::ui::ScreenViewer* viewer = streamViewer_;
         streamViewer_ = nullptr;

@@ -39,6 +39,7 @@ public:
     void setScreenVolume(int percent);
     void setFullScreenActive(bool active);
     void setPipActive(bool active);
+    void setRecordingActive(bool active);
     void refreshControls();
     void present();
 
@@ -58,6 +59,7 @@ signals:
     void modeChanged(ScreenStage::Mode mode);
     void fullScreenRequested();
     void pipRequested();
+    void recordToggled(bool active);
 
 protected:
     void keyPressEvent(QKeyEvent* event) override;
@@ -76,6 +78,7 @@ private:
     QPushButton* fillButton_{};
     QPushButton* actualButton_{};
     QPushButton* keyframeButton_{};
+    QPushButton* recordButton_{};
     QPushButton* pipButton_{};
     QPushButton* fullScreenButton_{};
     QPushButton* closeButton_{};

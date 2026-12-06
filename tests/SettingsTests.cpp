@@ -41,6 +41,8 @@ void TestDefaultsWhenTheFileIsMissing() {
     CHECK(settings.video.maxWidth == 960);
     CHECK(settings.video.bitrateMbps == 8);
     CHECK(settings.video.captureGpu);
+    CHECK(settings.video.preferH264);
+    CHECK(settings.video.captureCursor);
     CHECK(!settings.pushToTalk.enabled);
     CHECK(settings.pushToTalk.shortcut == QStringLiteral("Ctrl+Space"));
     CHECK(settings.stage.mode == QStringLiteral("fit"));
@@ -77,6 +79,8 @@ void TestRoundTrip() {
     written.video.maxWidth = 1280;
     written.video.bitrateMbps = 12;
     written.video.captureGpu = false;
+    written.video.preferH264 = false;
+    written.video.captureCursor = false;
     written.pushToTalk.enabled = true;
     written.pushToTalk.shortcut = QStringLiteral("Ctrl+Alt+V");
     written.stage.mode = QStringLiteral("fill");
@@ -121,6 +125,8 @@ void TestRoundTrip() {
     CHECK(loaded.video.maxWidth == 1280);
     CHECK(loaded.video.bitrateMbps == 12);
     CHECK(!loaded.video.captureGpu);
+    CHECK(!loaded.video.preferH264);
+    CHECK(!loaded.video.captureCursor);
     CHECK(loaded.pushToTalk.enabled);
     CHECK(loaded.pushToTalk.shortcut == QStringLiteral("Ctrl+Alt+V"));
     CHECK(loaded.stage.mode == QStringLiteral("fill"));

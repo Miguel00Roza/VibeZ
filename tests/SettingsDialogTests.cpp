@@ -61,15 +61,16 @@ void TestWidgetsReflectTheSavedSettings() {
     auto* sections = dialog.findChild<QListWidget*>(QStringLiteral("settingsSections"));
     CHECK(sections != nullptr);
     if (sections) {
-        CHECK(sections->count() == 4);
-        CHECK(sections->item(0)->text() == QStringLiteral("Áudio"));
-        CHECK(sections->item(1)->text() == QStringLiteral("Identidade"));
-        CHECK(sections->item(2)->text() == QStringLiteral("Vídeo"));
-        CHECK(sections->item(3)->text() == QStringLiteral("Atualizações"));
+        CHECK(sections->count() == 5);
+        CHECK(sections->item(0)->text() == QStringLiteral("Aparência"));
+        CHECK(sections->item(1)->text() == QStringLiteral("Áudio"));
+        CHECK(sections->item(2)->text() == QStringLiteral("Identidade"));
+        CHECK(sections->item(3)->text() == QStringLiteral("Vídeo"));
+        CHECK(sections->item(4)->text() == QStringLiteral("Atualizações"));
     }
     auto* stack = dialog.findChild<QStackedWidget*>(QStringLiteral("settingsStack"));
     CHECK(stack != nullptr);
-    if (stack) CHECK(stack->count() == 4);
+    if (stack) CHECK(stack->count() == 5);
 
     auto* gain = Find<QSlider>(dialog, "gainSlider");
     auto* master = Find<QSlider>(dialog, "masterSlider");
@@ -137,6 +138,8 @@ void TestAcceptCopiesTheWidgetsBack() {
     auto* width = Find<QSpinBox>(dialog, "widthSpin");
     auto* bitrate = Find<QComboBox>(dialog, "bitrateCombo");
     auto* captureGpu = Find<QCheckBox>(dialog, "captureGpuCheck");
+    auto* preferH264 = Find<QCheckBox>(dialog, "preferH264Check");
+    auto* captureCursor = Find<QCheckBox>(dialog, "captureCursorCheck");
     auto* shareAudio = Find<QCheckBox>(dialog, "shareSystemAudio");
     auto* echo = Find<QCheckBox>(dialog, "echoCancellation");
     auto* noise = Find<QCheckBox>(dialog, "noiseSuppression");
@@ -147,7 +150,8 @@ void TestAcceptCopiesTheWidgetsBack() {
     auto* pushToTalk = Find<QCheckBox>(dialog, "pushToTalkCheck");
     auto* updateOnStartup = Find<QCheckBox>(dialog, "checkUpdatesOnStartup");
     if (!gain || !master || !nickname || !host || !port || !fps || !quality || !width || !bitrate ||
-        !captureGpu || !shareAudio || !echo || !noise || !agc || !vad || !noiseLevel || !vadThreshold || !pushToTalk || !updateOnStartup) {
+        !captureGpu || !preferH264 || !captureCursor || !shareAudio || !echo || !noise || !agc || !vad ||
+        !noiseLevel || !vadThreshold || !pushToTalk || !updateOnStartup) {
         return;
     }
 
@@ -161,6 +165,8 @@ void TestAcceptCopiesTheWidgetsBack() {
     width->setValue(1920);
     bitrate->setCurrentIndex(bitrate->findData(20));
     captureGpu->setChecked(false);
+    preferH264->setChecked(false);
+    captureCursor->setChecked(false);
     shareAudio->setChecked(false);
     echo->setChecked(false);
     noise->setChecked(false);
@@ -186,6 +192,8 @@ void TestAcceptCopiesTheWidgetsBack() {
     CHECK(saved.video.maxWidth == 1920);
     CHECK(saved.video.bitrateMbps == 20);
     CHECK(!saved.video.captureGpu);
+    CHECK(!saved.video.preferH264);
+    CHECK(!saved.video.captureCursor);
     CHECK(!saved.audio.shareSystemAudio);
     CHECK(!saved.audio.echoCancellation);
     CHECK(!saved.audio.noiseSuppression);

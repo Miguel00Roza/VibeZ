@@ -1,5 +1,6 @@
 #include "client/ui/ChatHistoryStore.hpp"
 #include "client/ui/ChatRender.hpp"
+#include "client/ui/Theme.hpp"
 
 #include "tests/TestSupport.hpp"
 
@@ -165,13 +166,14 @@ void TestHtmlEscapesTextAndHighlightsMentions() {
     entry.timestamp = QDateTime::fromString(QStringLiteral("2026-11-15T10:04:00-03:00"), Qt::ISODate);
 
     const QString normal = ChatMessageHtml(entry, QStringLiteral("#5865f2"), QStringLiteral("Outro"), false);
+    const QString accentSurface = vibez::ui::theme::accentSurfaceColor().name();
     CHECK(normal.contains(QStringLiteral("&lt;b&gt;oi&lt;/b&gt;")));
     CHECK(!normal.contains(QStringLiteral("<b>oi</b>")));
-    CHECK(!normal.contains(QStringLiteral("background-color:#3c3f6b")));
+    CHECK(!normal.contains(QStringLiteral("background-color:%1").arg(accentSurface)));
     CHECK(normal.contains(QStringLiteral("10:04")));
 
     const QString mention = ChatMessageHtml(entry, QStringLiteral("#5865f2"), QStringLiteral("Ana"), false);
-    CHECK(mention.contains(QStringLiteral("background-color:#3c3f6b")));
+    CHECK(mention.contains(QStringLiteral("background-color:%1").arg(accentSurface)));
     CHECK(mention.contains(QStringLiteral("@Ana</span>")));
     CHECK(mention.contains(QStringLiteral("#5865f2")));
 }

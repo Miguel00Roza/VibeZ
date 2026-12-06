@@ -83,6 +83,10 @@ void ScreenStreamHub::Publish(SessionStream& stream, const PendingFrame& pending
 
 void ScreenStreamHub::PushFragment(const protocol::MediaHeader& header, const std::span<const std::uint8_t> payload) {
     if (header.type != protocol::MediaType::Video || payload.empty()) return;
+    // The browser page only decodes JPEG. A capable sender also publishes a
+    // JPEG companion stream flagged kMediaFlagCodecJpegCompat; H.264 access
+    // units must never be handed to the MJPG endpoint.
+    if (header.IsH264()) return;
     if (header.fragmentCount == 0 || header.fragmentCount > protocol::kMaxVideoFragments ||
         header.fragmentIndex >= header.fragmentCount) return;
 

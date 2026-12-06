@@ -458,7 +458,7 @@ void SettingsDialog::buildVideoTab(QWidget* tab) {
 
     fpsSpin_ = new QSpinBox;
     fpsSpin_->setObjectName(QStringLiteral("fpsSpin"));
-    fpsSpin_->setRange(1, 30);
+    fpsSpin_->setRange(1, 60);
     fpsSpin_->setSuffix(QStringLiteral(" fps"));
     fpsSpin_->setValue(settings_.video.fps);
     qualitySpin_ = new QSpinBox;
@@ -493,6 +493,18 @@ void SettingsDialog::buildVideoTab(QWidget* tab) {
         "sempre usa Windows Graphics Capture."));
     layout->addWidget(captureGpu_);
 
+    preferH264_ = new QCheckBox(QStringLiteral("Usar H.264 com aceleração de hardware quando disponível"));
+    preferH264_->setObjectName(QStringLiteral("preferH264Check"));
+    preferH264_->setChecked(settings_.video.preferH264);
+    preferH264_->setToolTip(QStringLiteral(
+        "Codifica a tela em H.264 (NVENC/AMF/QuickSync) com queda automática para JPEG. "
+        "Desative para transmitir somente JPEG."));
+    layout->addWidget(preferH264_);
+
+    captureCursor_ = new QCheckBox(QStringLiteral("Incluir o cursor do mouse na transmissão"));
+    captureCursor_->setObjectName(QStringLiteral("captureCursorCheck"));
+    captureCursor_->setChecked(settings_.video.captureCursor);
+    layout->addWidget(captureCursor_);
 
     auto* note = new QLabel(QStringLiteral("Mais qualidade e FPS aumentam o uso de rede. O padrão (10 fps, 55%, 960 px, "
                                            "8 Mbps) funciona bem em LAN."));
@@ -869,6 +881,8 @@ void SettingsDialog::saveWidgets() {
     settings_.video.maxWidth = widthSpin_->value();
     settings_.video.bitrateMbps = bitrateCombo_->currentData().toInt();
     settings_.video.captureGpu = captureGpu_->isChecked();
+    settings_.video.preferH264 = preferH264_->isChecked();
+    settings_.video.captureCursor = captureCursor_->isChecked();
 
     settings_.pushToTalk.enabled = pushToTalkCheck_->isChecked();
     const QKeySequence sequence = pushToTalkKey_->keySequence();

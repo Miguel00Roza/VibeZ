@@ -10,8 +10,14 @@ int main() {
     CHECK(kMinProtocolVersion == 4);
     CHECK(kMediaProtocolVersion == 4);
     CHECK(kMediaFlagSystemAudio == 0x02);
+    CHECK(kMediaFlagCodecH264 == 0x02);
+    CHECK(kMediaFlagCodecJpegCompat == 0x04);
+    CHECK(kMaxVideoFrameBytes == 8 * 1024 * 1024);
+    CHECK(kMaxVideoFragments >= (kMaxVideoFrameBytes + kMaxMediaPayload - 1) / kMaxMediaPayload);
     CHECK((kClientCapabilities & kCapabilityStats) != 0);
     CHECK((kServerCapabilities & kCapabilityNack) != 0);
+    CHECK((kClientCapabilities & kCapabilityH264) != 0);
+    CHECK((kServerCapabilities & kCapabilityH264) != 0);
 
     Writer payload;
     CHECK(payload.String("Miguel", 32));
@@ -99,6 +105,26 @@ int main() {
     MediaHeader invalidVideo = video;
     invalidVideo.fragmentIndex = invalidVideo.fragmentCount;
     CHECK(EncodeMediaHeader(invalidVideo).empty());
+
+    // H.264 and the JPEG companion are distinct video codecs. Both round-trip,
+    // but a frame may never claim both at once.
+    MediaHeader h264Video = video;
+    h264Video.flags = kMediaFlagKeyframe | kMediaFlagCodecH264;
+    const auto h264Packet = EncodeMediaHeader(h264Video);
+    CHECK(!h264Packet.empty());
+    const auto readH264 = DecodeMediaHeader(h264Packet);
+    CHECK(readH264 && readH264->IsH264() && readH264->IsKeyframe());
+
+    MediaHeader compatVideo = video;
+    compatVideo.flags = kMediaFlagCodecJpegCompat;
+    const auto compatPacket = EncodeMediaHeader(compatVideo);
+    CHECK(!compatPacket.empty());
+    const auto readCompat = DecodeMediaHeader(compatPacket);
+    CHECK(readCompat && readCompat->IsJpegCompat() && !readCompat->IsH264());
+
+    MediaHeader bothCodecs = video;
+    bothCodecs.flags = kMediaFlagCodecH264 | kMediaFlagCodecJpegCompat;
+    CHECK(EncodeMediaHeader(bothCodecs).empty());
 
     MediaHeader unknownFlags = video;
     unknownFlags.flags = 0x80;

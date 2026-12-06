@@ -71,6 +71,11 @@ public:
     bool Start(const Source& source, int fps, QString& error);
     void Stop();
 
+    // Whether the mouse pointer is composited into the captured frame. WGC
+    // supports it natively; the GDI fallback cannot draw it.
+    void SetCursorCapture(bool enabled);
+    [[nodiscard]] bool CursorCapture() const;
+
     [[nodiscard]] bool running() const;
     [[nodiscard]] bool usesWgc() const;
 

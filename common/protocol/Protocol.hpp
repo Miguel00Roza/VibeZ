@@ -25,13 +25,29 @@ constexpr std::size_t kMediaHeaderSize = 34;
 // at least this big: Winsock drops a datagram (WSAEMSGSIZE) when the buffer is
 // smaller, which silently loses every full-size video fragment.
 constexpr std::size_t kMaxMediaDatagram = kMediaHeaderSize + kMaxMediaPayload;
-constexpr std::size_t kMaxVideoFrameBytes = 2 * 1024 * 1024;
-constexpr std::size_t kMaxVideoFragments = 2048;
+// H.264 keyframes are much larger than a JPEG frame at the same resolution.
+// 8 MiB covers a 1440p IDR with headroom while the fragment count keeps every
+// frame representable in the 16-bit header field (8 MiB / 1200 = ~6991).
+constexpr std::size_t kMaxVideoFrameBytes = 8 * 1024 * 1024;
+constexpr std::size_t kMaxVideoFragments = 8192;
 constexpr std::uint8_t kMediaFlagKeyframe = 0x01;
 // Marks an audio datagram that carries the shared computer sound instead of
 // the microphone. Two independent streams let the receiver control the voice
-// and the screen-audio volume separately.
+// and the screen-audio volume separately. On video datagrams the same bit
+// marks an H.264 access unit instead.
 constexpr std::uint8_t kMediaFlagSystemAudio = 0x02;
+// Video flags. The media header stays at v4; these bits are only meaningful on
+// video datagrams, and the server filters each codec so a client never receives
+// bytes its decoder cannot handle.
+constexpr std::uint8_t kMediaFlagCodecH264 = 0x02;
+// A low-rate JPEG companion stream. It is delivered to the web viewer and to
+// participants that did not advertise H.264 support, keeping old clients and
+// the browser working while a capable sender uses H.264.
+constexpr std::uint8_t kMediaFlagCodecJpegCompat = 0x04;
+constexpr std::uint8_t kMediaFlagVideoMask =
+    kMediaFlagKeyframe | kMediaFlagCodecH264 | kMediaFlagCodecJpegCompat;
+// H.264 negotiated in the v5 Hello capability mask.
+constexpr std::uint32_t kCapabilityH264 = 1u << 5;
 
 // Feature bits exchanged in the v5 Hello. A peer must only receive messages it
 // advertised: the server drops stats/NACK traffic for v4 clients instead of
@@ -42,7 +58,8 @@ constexpr std::uint32_t kCapabilityTcpMedia = 1u << 2;
 constexpr std::uint32_t kCapabilityAdaptiveBitrate = 1u << 3;
 constexpr std::uint32_t kCapabilityIpv6 = 1u << 4;
 constexpr std::uint32_t kClientCapabilities =
-    kCapabilityStats | kCapabilityNack | kCapabilityTcpMedia | kCapabilityAdaptiveBitrate | kCapabilityIpv6;
+    kCapabilityStats | kCapabilityNack | kCapabilityTcpMedia | kCapabilityAdaptiveBitrate | kCapabilityIpv6 |
+    kCapabilityH264;
 constexpr std::uint32_t kServerCapabilities = kClientCapabilities;
 
 enum class ControlType : std::uint8_t {
@@ -78,6 +95,8 @@ struct MediaHeader {
     std::uint16_t version{kMediaProtocolVersion};
 
     [[nodiscard]] bool IsKeyframe() const noexcept { return (flags & kMediaFlagKeyframe) != 0; }
+    [[nodiscard]] bool IsH264() const noexcept { return (flags & kMediaFlagCodecH264) != 0; }
+    [[nodiscard]] bool IsJpegCompat() const noexcept { return (flags & kMediaFlagCodecJpegCompat) != 0; }
 };
 
 class Writer {

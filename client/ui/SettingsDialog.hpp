@@ -111,6 +111,8 @@ private:
     QSpinBox* widthSpin_{};
     QComboBox* bitrateCombo_{};
     QCheckBox* captureGpu_{};
+    QCheckBox* preferH264_{};
+    QCheckBox* captureCursor_{};
     QCheckBox* pushToTalkCheck_{};
     QKeySequenceEdit* pushToTalkKey_{};
 

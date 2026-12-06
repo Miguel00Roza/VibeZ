@@ -6,6 +6,8 @@
 #include <QWidget>
 
 class QLabel;
+class QPushButton;
+class QTimer;
 
 namespace vibez::ui {
 
@@ -86,13 +88,27 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void enterEvent(QEnterEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     void dismiss();
+    void buildOverlay();
+    void setStageMode(ScreenStage::Mode mode);
+    void showOverlay();
+    void hideOverlay();
+    void positionOverlay();
+    void updateZoomLabel();
 
     Role role_{};
     ScreenStage* stage_{};
     QLabel* hint_{};
+    QWidget* overlay_{};
+    QPushButton* fitButton_{};
+    QPushButton* fillButton_{};
+    QPushButton* actualButton_{};
+    QTimer* overlayTimer_{};
+    QLabel* zoomLabel_{};
     QPoint dragOffset_;
     bool dragging_{};
 };
