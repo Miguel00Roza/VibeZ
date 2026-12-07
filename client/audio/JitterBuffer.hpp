@@ -19,7 +19,15 @@ public:
         if (packet.empty() || capacity_ == 0) return false;
         if (!nextSequence_) nextSequence_ = sequence;
         const auto distance = static_cast<std::int32_t>(sequence - *nextSequence_);
-        if (distance < 0 || static_cast<std::size_t>(distance) >= capacity_) return false;
+        if (distance < 0) return false;
+        if (static_cast<std::size_t>(distance) >= capacity_) {
+            // A long receive stall can leave the playout cursor more than one
+            // buffer behind. Rejecting every later packet would then silence
+            // this stream forever. Drop stale queued audio and re-prime at the
+            // first fresh packet; a short reordering still stays in the buffer.
+            packets_.clear();
+            nextSequence_ = sequence;
+        }
         return packets_.emplace(sequence, std::vector<std::uint8_t>(packet.begin(), packet.end())).second;
     }
 

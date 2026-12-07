@@ -47,6 +47,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -79,6 +80,13 @@ using vibez::ui::MemberView;
 namespace {
 
 using vibez::client::ConnectionState;
+
+struct ComThreadScope {
+    const HRESULT result{CoInitializeEx(nullptr, COINIT_MULTITHREADED)};
+    ~ComThreadScope() {
+        if (result == S_OK || result == S_FALSE) CoUninitialize();
+    }
+};
 
 // Hotkey ids; any value works as long as it is unique for this thread while the
 // window exists.
@@ -278,9 +286,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
     showConnectPage();
     updateAudioLabel();
     updateStatusBar();
+    startVideoDecodeWorker();
 }
 
 MainWindow::~MainWindow() {
+    stopShareEncodeWorker();
+    stopVideoDecodeWorker();
     // Stop the worker threads and drop the UI connections before QObject
     // destroys the child controller, which emits state signals while stopping.
     disconnect(controller_, nullptr, this, nullptr);
@@ -1559,6 +1570,8 @@ void MainWindow::toggleSharing(const bool sharing) {
         forceKeyframe_ = true;
         shareWidth_ = static_cast<quint16>(size.width());
         shareHeight_ = static_cast<quint16>(size.height());
+        shareEncoderFailed_ = false;
+        startShareEncodeWorker();
         shareTimer_->start(std::max(1, 1000 / std::max(1, shareFps_)));
         appendLog(QStringLiteral("Transmitindo em %1×%2 a %3 FPS (%4).")
                       .arg(size.width())
@@ -1587,8 +1600,105 @@ void MainWindow::toggleSharing(const bool sharing) {
 // already reset them (or that only want the devices released).
 void MainWindow::releaseCapture() {
     if (shareTimer_) shareTimer_->stop();
+    stopShareEncodeWorker();
     screenCapture_.Stop();
     sharedScreen_ = nullptr;
+}
+
+void MainWindow::startShareEncodeWorker() {
+    stopShareEncodeWorker();
+    {
+        std::lock_guard lock(shareEncodeMutex_);
+        shareEncodeStopping_ = false;
+        shareEncodeQueue_.clear();
+    }
+    shareEncodeThread_ = std::thread([this] {
+        [[maybe_unused]] const ComThreadScope com;
+        while (true) {
+            ShareEncodeJob job;
+            {
+                std::unique_lock lock(shareEncodeMutex_);
+                shareEncodeReady_.wait(lock, [this] { return shareEncodeStopping_ || !shareEncodeQueue_.empty(); });
+                if (shareEncodeStopping_) return;
+                job = std::move(shareEncodeQueue_.front());
+                shareEncodeQueue_.pop_front();
+            }
+
+            QImage image = job.image;
+            if (job.maxWidth > 0 && image.width() > job.maxWidth) {
+                image = image.scaledToWidth(job.maxWidth, Qt::SmoothTransformation);
+            }
+            if (image.isNull()) continue;
+            if (image.format() != QImage::Format_ARGB32) image = image.convertToFormat(QImage::Format_ARGB32);
+
+            if (job.useH264 && !shareEncoderFailed_) {
+                if (sendH264Frame(image, job.keyframe, job.fps, job.bitrateMbps)) {
+                    // The compatibility stream is only for browser and older
+                    // clients; keep it sparse to preserve bandwidth for voice.
+                    const int interval = (std::max)(1, job.fps / 2);
+                    if (++companionFrameCounter_ >= interval) {
+                        companionFrameCounter_ = 0;
+                        sendJpegCompanion(image, job.maxWidth, job.jpegQuality);
+                    }
+                    continue;
+                }
+                shareEncoderFailed_ = true;
+                h264Encoder_.reset();
+                h264EncodeSize_ = {};
+                QMetaObject::invokeMethod(this, [this] {
+                    h264Sharing_ = false;
+                    appendLog(QStringLiteral("Encoder H.264 indisponÃ­vel; continuando em JPEG."));
+                }, Qt::QueuedConnection);
+            }
+
+            const auto fps = job.fps > 0 ? job.fps : 10;
+            const auto bitrate = (std::max)(500000.0, job.bitrateMbps * 1000000.0);
+            const auto budget = static_cast<std::size_t>(bitrate / 8.0 / fps * (job.keyframe ? 2.0 : 1.05));
+            const auto frameLimit = (std::min)((std::max)(budget, static_cast<std::size_t>(12 * 1024)),
+                                               vibez::protocol::kMaxVideoFrameBytes);
+            QByteArray jpeg;
+            int quality = job.jpegQuality;
+            double scale = std::clamp(shareEncodeScale_, 0.30, 1.0);
+            if (shareFrameBytes_ > 0 && shareFrameBytes_ < static_cast<qsizetype>(frameLimit * 2 / 3)) {
+                scale = (std::min)(1.0, scale * 1.08);
+            }
+            qsizetype previousSize = 0;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                QImage candidate = image;
+                if (scale < 0.999) {
+                    candidate = image.scaled((std::max)(1, static_cast<int>(image.width() * scale)),
+                                             (std::max)(1, static_cast<int>(image.height() * scale)),
+                                             Qt::KeepAspectRatio,
+                                             attempt == 0 ? Qt::SmoothTransformation : Qt::FastTransformation);
+                }
+                QByteArray encoded;
+                QBuffer buffer(&encoded);
+                buffer.open(QIODevice::WriteOnly);
+                if (!candidate.save(&buffer, "JPG", quality)) break;
+                jpeg = std::move(encoded);
+                if (jpeg.size() <= static_cast<qsizetype>(frameLimit)) break;
+                if (attempt > 0 && jpeg.size() >= previousSize) break;
+                previousSize = jpeg.size();
+                const double ratio = static_cast<double>(frameLimit) / static_cast<double>(jpeg.size());
+                if (quality > 35 && ratio > 0.7) quality = (std::max)(35, quality - 10);
+                else scale = std::clamp(scale * std::sqrt((std::max)(0.20, ratio)), 0.30, 1.0);
+            }
+            shareEncodeScale_ = scale;
+            if (jpeg.isEmpty() || jpeg.size() > static_cast<qsizetype>(frameLimit)) continue;
+            shareFrameBytes_ = jpeg.size();
+            controller_->sendScreenFrame(jpeg, job.keyframe);
+        }
+    });
+}
+
+void MainWindow::stopShareEncodeWorker() {
+    {
+        std::lock_guard lock(shareEncodeMutex_);
+        shareEncodeStopping_ = true;
+        shareEncodeQueue_.clear();
+    }
+    shareEncodeReady_.notify_all();
+    if (shareEncodeThread_.joinable()) shareEncodeThread_.join();
 }
 
 void MainWindow::captureScreenFrame() {
@@ -1614,6 +1724,22 @@ void MainWindow::captureScreenFrame() {
         image = sharedScreen_->grabWindow(0).toImage();
         if (image.isNull()) return;
     }
+    if (shareEncodeThread_.joinable()) {
+        ShareEncodeJob job{image, forceKeyframe_, h264Sharing_, shareFps_, shareJpegQuality_,
+                           shareMaxWidth_, shareBitrateMbps_};
+        forceKeyframe_ = false;
+        {
+            std::lock_guard lock(shareEncodeMutex_);
+            if (shareEncodeStopping_) return;
+            if (!shareEncodeQueue_.empty()) {
+                job.keyframe = job.keyframe || shareEncodeQueue_.back().keyframe;
+                shareEncodeQueue_.clear();
+            }
+            shareEncodeQueue_.push_back(std::move(job));
+        }
+        shareEncodeReady_.notify_one();
+        return;
+    }
     if (shareMaxWidth_ > 0 && image.width() > shareMaxWidth_) {
         image = image.scaledToWidth(shareMaxWidth_, Qt::SmoothTransformation);
     }
@@ -1621,7 +1747,7 @@ void MainWindow::captureScreenFrame() {
     if (image.format() != QImage::Format_ARGB32) image = image.convertToFormat(QImage::Format_ARGB32);
 
     if (h264Sharing_) {
-        if (sendH264Frame(image, forceKeyframe_)) {
+        if (sendH264Frame(image, forceKeyframe_, shareFps_, shareBitrateMbps_)) {
             forceKeyframe_ = false;
             // The browser viewer only decodes JPEG. Match the configured capture
             // rate (up to 60 fps); dividing FPS by two here used that value as a
@@ -1631,7 +1757,7 @@ void MainWindow::captureScreenFrame() {
             const int interval = (captureFps + companionFps - 1) / companionFps;
             if (++companionFrameCounter_ >= interval) {
                 companionFrameCounter_ = 0;
-                sendJpegCompanion(image);
+                sendJpegCompanion(image, shareMaxWidth_, shareJpegQuality_);
             }
             return;
         }
@@ -1695,7 +1821,8 @@ void MainWindow::captureScreenFrame() {
     if (controller_->sendScreenFrame(jpeg, keyframe)) forceKeyframe_ = false;
 }
 
-bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe) {
+bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const int configuredFps,
+                               const int configuredBitrateMbps) {
     if (image.isNull()) return true;
     // H.264 needs even dimensions; the capture size is only cropped by at most
     // one pixel, which is invisible and keeps the encoder happy.
@@ -1703,8 +1830,8 @@ bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe) {
     const int height = image.height() - (image.height() % 2);
     if (width < 16 || height < 16) return false;
 
-    const int fps = (std::max)(1, shareFps_);
-    const int bitrate = (std::max)(500000, shareBitrateMbps_ * 1000000);
+    const int fps = (std::max)(1, configuredFps);
+    const int bitrate = (std::max)(500000, configuredBitrateMbps * 1000000);
     const QSize size(width, height);
     if (!h264Encoder_ || h264EncodeSize_ != size) {
         h264Encoder_ = std::make_unique<vibez::video::H264Encoder>();
@@ -1738,27 +1865,52 @@ bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe) {
     return true;
 }
 
-void MainWindow::sendJpegCompanion(const QImage& image) {
+void MainWindow::sendJpegCompanion(const QImage& image, const int configuredMaxWidth, const int configuredQuality) {
     if (image.isNull()) return;
     // The companion only has to keep the browser and legacy clients readable,
     // so it stays small and cheap. H.264 viewers ignore it.
-    const int maxWidth = (std::max)(320, (std::min)(shareMaxWidth_ > 0 ? shareMaxWidth_ : 960, 960));
+    const int maxWidth = (std::max)(320, (std::min)(configuredMaxWidth > 0 ? configuredMaxWidth : 960, 960));
     QImage frame = image;
     if (frame.width() > maxWidth) frame = frame.scaledToWidth(maxWidth, Qt::FastTransformation);
     QByteArray jpeg;
     QBuffer buffer(&jpeg);
     buffer.open(QIODevice::WriteOnly);
-    const int quality = (std::max)(30, (std::min)(shareJpegQuality_, 60));
+    const int quality = (std::max)(30, (std::min)(configuredQuality, 60));
     if (!frame.save(&buffer, "JPG", quality)) return;
     controller_->sendScreenFrame(jpeg, false, vibez::client::VideoCodec::JpegCompat);
 }
 
 void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& payload, const int codec,
-                                      const bool /*keyframe*/) {
+                                      const bool keyframe) {
     // Only the stream the user chose is decoded and painted. Other senders are
     // ignored until a participant card or the banner opens their viewer, which
     // keeps the client cheap when several people share at once.
     if (!streamViewer_ || senderId == 0 || senderId != viewingUserId_) return;
+
+    if (videoDecodeThread_.joinable()) {
+        VideoDecodeJob job;
+        job.senderId = senderId;
+        job.payload = payload;
+        job.codec = codec;
+        job.keyframe = keyframe;
+        if (codec == static_cast<int>(vibez::client::VideoCodec::H264)) {
+            for (const auto& user : controller_->users()) {
+                if (user.id == senderId) {
+                    job.width = static_cast<int>(user.shareWidth);
+                    job.height = static_cast<int>(user.shareHeight);
+                    break;
+                }
+            }
+        }
+        {
+            std::lock_guard lock(videoDecodeMutex_);
+            if (videoDecodeStopping_) return;
+            if (videoDecodeQueue_.size() >= 2) videoDecodeQueue_.pop_front();
+            videoDecodeQueue_.push_back(std::move(job));
+        }
+        videoDecodeReady_.notify_one();
+        return;
+    }
 
     const bool h264 = codec == static_cast<int>(vibez::client::VideoCodec::H264);
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -1805,6 +1957,91 @@ void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& 
 
     // Keep the native image: ScreenStage scales while painting, so full screen
     // and window resizes never resample an already-shrunk frame.
+    streamViewer_->setFrame(image);
+    pushViewerFrame();
+    writeRecordingFrame(image);
+}
+
+void MainWindow::startVideoDecodeWorker() {
+    videoDecodeThread_ = std::thread([this] {
+        [[maybe_unused]] const ComThreadScope com;
+        std::unique_ptr<vibez::video::H264Decoder> decoder;
+        while (true) {
+            VideoDecodeJob job;
+            {
+                std::unique_lock lock(videoDecodeMutex_);
+                videoDecodeReady_.wait(lock, [this] { return videoDecodeStopping_ || !videoDecodeQueue_.empty(); });
+                if (videoDecodeStopping_) return;
+                job = std::move(videoDecodeQueue_.front());
+                videoDecodeQueue_.pop_front();
+            }
+            if (job.reset) {
+                if (decoder) decoder->Reset();
+                continue;
+            }
+
+            QImage image;
+            bool failed = false;
+            if (job.codec == static_cast<int>(vibez::client::VideoCodec::H264)) {
+                if (!decoder) decoder = std::make_unique<vibez::video::H264Decoder>();
+                if (job.width > 0 && job.height > 0) decoder->SetStreamSize(job.width, job.height);
+                vibez::video::DecodedFrame decoded;
+                if (!decoder->Decode(reinterpret_cast<const std::uint8_t*>(job.payload.constData()),
+                                     static_cast<std::size_t>(job.payload.size()), decoded)) {
+                    failed = true;
+                } else if (!decoded.bgra.empty() && decoded.width > 0 && decoded.height > 0) {
+                    image = QImage(decoded.bgra.data(), decoded.width, decoded.height, decoded.width * 4,
+                                   QImage::Format_ARGB32).copy();
+                    failed = image.isNull();
+                }
+            } else if (!image.loadFromData(job.payload, "JPG")) {
+                failed = true;
+            }
+
+            QMetaObject::invokeMethod(this, [this, senderId = job.senderId, image = std::move(image),
+                                             codec = job.codec, keyframe = job.keyframe, failed]() mutable {
+                onDecodedVideoFrame(senderId, std::move(image), codec, keyframe, failed);
+            }, Qt::QueuedConnection);
+        }
+    });
+}
+
+void MainWindow::stopVideoDecodeWorker() {
+    {
+        std::lock_guard lock(videoDecodeMutex_);
+        videoDecodeStopping_ = true;
+        videoDecodeQueue_.clear();
+    }
+    videoDecodeReady_.notify_all();
+    if (videoDecodeThread_.joinable()) videoDecodeThread_.join();
+}
+
+void MainWindow::resetVideoDecodeWorker() {
+    std::lock_guard lock(videoDecodeMutex_);
+    videoDecodeQueue_.clear();
+    VideoDecodeJob reset;
+    reset.reset = true;
+    videoDecodeQueue_.push_back(std::move(reset));
+    videoDecodeReady_.notify_one();
+}
+
+void MainWindow::onDecodedVideoFrame(const quint32 senderId, QImage image, const int codec,
+                                    const bool /*keyframe*/, const bool failed) {
+    if (!streamViewer_ || senderId == 0 || senderId != viewingUserId_) return;
+    const bool h264 = codec == static_cast<int>(vibez::client::VideoCodec::H264);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (failed && h264) {
+        lastH264FrameMs_ = 0;
+        controller_->requestKeyframe(senderId);
+        return;
+    }
+    if (failed) return;
+    if (image.isNull()) return; // The decoder consumed a packet but has no display frame yet.
+    if (h264) {
+        lastH264FrameMs_ = now;
+    } else if (!h264DecodeBroken_ && lastH264FrameMs_ > 0 && now - lastH264FrameMs_ < 1500) {
+        return;
+    }
     streamViewer_->setFrame(image);
     pushViewerFrame();
     writeRecordingFrame(image);
@@ -1955,7 +2192,7 @@ void MainWindow::openStreamViewer(const quint32 userId) {
     viewingUserId_ = userId;
     h264DecodeBroken_ = false;
     lastH264FrameMs_ = 0;
-    if (h264Decoder_) h264Decoder_->Reset();
+    resetVideoDecodeWorker();
     streamViewer_->setSharers(SharingParticipants(users, controller_->sessionId()), userId);
     streamViewer_->setActive(userId, name);
     streamViewer_->setScreenVolume(userScreenVolumes_.value(userId, 100));

@@ -130,6 +130,10 @@ struct NetworkClient::Impl {
     std::atomic<std::uint32_t> serverCapabilities{};
     std::atomic_bool forceTcpMedia{};
     std::atomic_bool useTcpMedia{};
+    // Video yields between TCP media packets whenever an audio sender is
+    // waiting for the shared socket. TCP has unavoidable head-of-line delay,
+    // so keep each video write small and give the next write to voice first.
+    std::atomic_uint32_t audioSendWaiters{};
     std::atomic_bool udpVerified{};
     std::atomic<std::uint64_t> lastUdpEchoMs{};
 
@@ -1132,6 +1136,14 @@ bool NetworkClient::SendAudio(const std::uint32_t sequence, const std::uint64_t 
     if (headerBytes.empty()) return false;
     std::vector<std::uint8_t> packet = headerBytes;
     packet.insert(packet.end(), payload.begin(), payload.end());
+    struct AudioWaiter {
+        std::atomic_uint32_t& count;
+        explicit AudioWaiter(std::atomic_uint32_t& value) : count(value) {
+            count.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~AudioWaiter() { count.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+    [[maybe_unused]] AudioWaiter waiter(impl_->audioSendWaiters);
     return impl_->SendMediaPacket(packet);
 }
 
@@ -1151,6 +1163,9 @@ bool NetworkClient::SendVideo(const std::uint32_t sequence, const std::uint64_t 
     std::vector<std::uint8_t> packet = headerBytes;
     packet.insert(packet.end(), payload.begin(), payload.end());
     impl_->StoreTxVideoPacket(sequence, packet);
+    while (impl_->TcpMediaActive() && impl_->audioSendWaiters.load(std::memory_order_acquire) != 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     return impl_->SendMediaPacket(packet);
 }
 

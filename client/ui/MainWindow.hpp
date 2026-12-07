@@ -15,6 +15,10 @@
 #include <QString>
 
 #include <memory>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 namespace vibez::ui {
 class ChatInput;
@@ -119,9 +123,15 @@ private:
     void releaseCapture();
     void restartAudio();
     void captureScreenFrame();
-    bool sendH264Frame(const QImage& image, bool keyframe);
-    void sendJpegCompanion(const QImage& image);
+    void startShareEncodeWorker();
+    void stopShareEncodeWorker();
+    bool sendH264Frame(const QImage& image, bool keyframe, int fps, int bitrateMbps);
+    void sendJpegCompanion(const QImage& image, int maxWidth, int quality);
     void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
+    void startVideoDecodeWorker();
+    void stopVideoDecodeWorker();
+    void resetVideoDecodeWorker();
+    void onDecodedVideoFrame(quint32 senderId, QImage image, int codec, bool keyframe, bool failed);
     void toggleRecording(bool active);
     void stopRecording(const QString& reason);
     void writeRecordingFrame(const QImage& image);
@@ -277,8 +287,37 @@ private:
     // encoder is kept alive across frames so the MFT can use inter-frame
     // prediction; JPEG remains the fallback and also feeds the web viewer.
     std::unique_ptr<vibez::video::H264Encoder> h264Encoder_;
-    std::unique_ptr<vibez::video::H264Decoder> h264Decoder_;
+    std::unique_ptr<vibez::video::H264Decoder> h264Decoder_; // Used only if the decode worker is unavailable.
     std::unique_ptr<vibez::video::VideoRecorder> recorder_;
+    struct ShareEncodeJob {
+        QImage image;
+        bool keyframe{};
+        bool useH264{};
+        int fps{};
+        int jpegQuality{};
+        int maxWidth{};
+        int bitrateMbps{};
+    };
+    std::mutex shareEncodeMutex_;
+    std::condition_variable shareEncodeReady_;
+    std::deque<ShareEncodeJob> shareEncodeQueue_;
+    std::thread shareEncodeThread_;
+    bool shareEncodeStopping_{};
+    bool shareEncoderFailed_{};
+    struct VideoDecodeJob {
+        quint32 senderId{};
+        QByteArray payload;
+        int codec{};
+        bool keyframe{};
+        int width{};
+        int height{};
+        bool reset{};
+    };
+    std::mutex videoDecodeMutex_;
+    std::condition_variable videoDecodeReady_;
+    std::deque<VideoDecodeJob> videoDecodeQueue_;
+    std::thread videoDecodeThread_;
+    bool videoDecodeStopping_{};
     qint64 recordingStartMs_{};
     QString recordingPath_;
     bool h264Sharing_{};

@@ -6,8 +6,8 @@ VibeZ é uma aplicação nativa para comunicação em tempo real. A fundação a
 
 | Produto | Arquivo | Tamanho |
 |---|---|---|
-| Cliente (voz + tela) | [VibeZ-Setup-0.8.1.exe](dist/VibeZ-Setup-0.8.1.exe) | 11,3 MB |
-| Servidor | [VibeZServer-Setup-0.8.1.exe](dist/VibeZServer-Setup-0.8.1.exe) | 2,8 MB |
+| Cliente (voz + tela) | [VibeZ-Setup-0.8.2.exe](dist/VibeZ-Setup-0.8.2.exe) | 11,0 MiB |
+| Servidor | [VibeZServer-Setup-0.8.2.exe](dist/VibeZServer-Setup-0.8.2.exe) | 2,7 MiB |
 
 Windows 10/11 x64. A instalação é por usuário e não pede administrador. Os instaladores não são assinados digitalmente: se o SmartScreen aparecer, use **Mais informações → Executar assim mesmo**.
 
@@ -18,8 +18,8 @@ A release oficial fica em [github.com/Miguel00Roza/VibeZ/releases](https://githu
 SHA256:
 
 ```text
-VibeZ-Setup-0.8.1.exe        048337E764A36266A6BEEBF94E0C1E84F801068B835BD0253706B2FE82EFA10E
-VibeZServer-Setup-0.8.1.exe  C17B2139576A8A8A7E17761F9611EB285CD419830264E6DF143DEFFCCA22763F
+VibeZ-Setup-0.8.2.exe        SHA-256 2545ead18f51e5020cf2eacd53d46c9f7bf4fa995d1722e0dea17ec5e2becc0d
+VibeZServer-Setup-0.8.2.exe  SHA-256 fe23634bc22c98e83b52008a437b509a825b04d16d414e705c1debb3576f0c02
 ```
 
 ## Novidades da 0.8.1

@@ -241,7 +241,13 @@ struct ClientSession::Impl {
                 std::uint8_t flags = job.keyframe ? protocol::kMediaFlagKeyframe : 0;
                 if (job.codec == VideoCodec::H264) flags |= protocol::kMediaFlagCodecH264;
                 if (job.codec == VideoCodec::JpegCompat) flags |= protocol::kMediaFlagCodecJpegCompat;
-                const auto bitrate = std::max(500000.0, EffectiveVideoBitrate());
+                const auto transport = network.Snapshot();
+                // TCP preserves every byte and places media behind any queued
+                // video bytes. Cap screen traffic on that transport so the
+                // audio path has room and latency remains bounded.
+                const auto bitrate = transport.tcpMedia
+                    ? 400000.0
+                    : std::max(500000.0, EffectiveVideoBitrate());
 
                 auto nextSend = std::chrono::steady_clock::now();
                 for (std::size_t index = 0; index < fragmentCount && !videoStopping.load(); ++index) {
