@@ -2499,7 +2499,7 @@ void MainWindow::showNetworkStats() {
     text->setTextFormat(Qt::RichText);
     text->setTextInteractionFlags(Qt::TextSelectableByMouse);
     text->setWordWrap(true);
-    text->setMinimumHeight(220);
+    text->setMinimumHeight(320);
     text->setAlignment(Qt::AlignTop | Qt::AlignLeft);
     layout->addWidget(text, 1);
 
@@ -2542,6 +2542,24 @@ void MainWindow::showNetworkStats() {
         html += QStringLiteral("<b>NACKs enviados:</b> %1 &nbsp;·&nbsp; <b>Reenvios:</b> %2<br>")
                     .arg(summary.nacksSent)
                     .arg(summary.retransmits);
+
+        const auto& media = summary.media;
+        html += QStringLiteral("<b>Vídeo enviado:</b> %1 fps &nbsp;·&nbsp; %2<br>")
+                    .arg(QString::number(media.sendFps, 'f', 1), formatRate(media.sendBytesPerSecond * 8.0));
+        html += QStringLiteral("<b>Vídeo recebido:</b> %1 fps &nbsp;·&nbsp; <b>Bitrate alvo:</b> %2<br>")
+                    .arg(QString::number(media.receiveFps, 'f', 1), formatRate(media.targetBitrateBps));
+        const QString queueColor = summary.outboundDroppedMessages > 0 ? vibez::ui::theme::kYellow
+                                                                       : vibez::ui::theme::kMutedDim;
+        html += QStringLiteral("<b>Fila TCP:</b> %1 em %2 mensagens &nbsp;·&nbsp; "
+                               "<span style='color:%3'>descartados: %4 (%5)</span><br>")
+                    .arg(formatBytes(summary.outboundQueueBytes))
+                    .arg(summary.outboundQueueMessages)
+                    .arg(queueColor, QString::number(summary.outboundDroppedMessages),
+                         formatBytes(summary.outboundDroppedBytes));
+        html += QStringLiteral("<span style='color:%1'>Quadros: %2 enviados · %3 recebidos</span><br>")
+                    .arg(vibez::ui::theme::kMutedDim)
+                    .arg(media.framesSent)
+                    .arg(media.framesReceived);
 
         html += QStringLiteral("<hr><b>Participantes</b><br>");
         if (summary.peers.empty()) {

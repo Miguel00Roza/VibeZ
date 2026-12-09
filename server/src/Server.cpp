@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -31,9 +32,17 @@ constexpr std::size_t kMaxSendChunkBytes = 64 * 1024;
 constexpr std::size_t kSessionHighWaterBytes = 128 * 1024;
 constexpr std::size_t kSessionHardLimitBytes = 2 * 1024 * 1024;
 constexpr std::size_t kSessionMaxMessages = 8192;
+// Periodic diagnostics: a slow peer shows up in the log (queue pressure / video
+// drops) before users report freezes.
+constexpr std::uint64_t kStatsLogIntervalMs = 5000;
 
 constexpr net::OutboundQueue::Config SessionQueueConfig() {
     return net::OutboundQueue::Config{kSessionHighWaterBytes, kSessionHardLimitBytes, kSessionMaxMessages};
+}
+
+std::uint64_t NowMilliseconds() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 struct Channel { std::uint32_t id; std::string name; };
@@ -67,6 +76,10 @@ struct Session {
     // Last CompanionHint value sent to a sharer (-1 = never sent). Used so the
     // server only pushes the hint when the need actually changes.
     int companionHint{-1};
+    // Cumulative drop counters of the last diagnostics log, so only new drops
+    // are printed instead of repeating the same number every interval.
+    std::size_t loggedDroppedMessages{};
+    std::size_t loggedDroppedBytes{};
 };
 
 std::vector<std::uint8_t> ErrorPayload(const std::string& text) {
@@ -86,6 +99,32 @@ struct Server::Impl {
     std::shared_ptr<ScreenStreamHub> hub{std::make_shared<ScreenStreamHub>()};
     std::shared_ptr<SystemAudioHub> audioHub{std::make_shared<SystemAudioHub>()};
     std::unique_ptr<WebServer> web;
+    std::uint64_t lastStatsLogMs{};
+
+    // Prints a one-line diagnostic only for peers whose send queue is under
+    // pressure or that lost video in the last interval. Runs on the relay loop,
+    // so it must stay cheap and quiet.
+    void LogNetworkStats(const std::uint64_t nowMs) {
+        if (nowMs - lastStatsLogMs < kStatsLogIntervalMs) return;
+        lastStatsLogMs = nowMs;
+        for (auto& [socket, session] : sessions) {
+            const auto dropped = session.outbound.DroppedMessages();
+            const auto droppedBytes = session.outbound.DroppedBytes();
+            const auto newDrops = dropped >= session.loggedDroppedMessages
+                                      ? dropped - session.loggedDroppedMessages : 0;
+            const auto newDropBytes = droppedBytes >= session.loggedDroppedBytes
+                                          ? droppedBytes - session.loggedDroppedBytes : 0;
+            const auto queued = session.outbound.Bytes();
+            session.loggedDroppedMessages = dropped;
+            session.loggedDroppedBytes = droppedBytes;
+            if (!session.authenticated) continue;
+            if (newDrops == 0 && queued < kSessionHighWaterBytes) continue;
+            std::cerr << "Rede: " << (session.name.empty() ? "pendente" : session.name)
+                      << " | fila " << queued / 1024 << " KB em " << session.outbound.MessageCount()
+                      << " msgs | video descartado " << newDrops << " (" << newDropBytes / 1024
+                      << " KB) nos ultimos 5s\n";
+        }
+    }
 
     void CloseSession(const net::SocketHandle socket) {
         const auto it = sessions.find(socket);
@@ -814,6 +853,7 @@ bool Server::Run() {
         // Flush queued replies/media. Draining every session each iteration
         // also covers data enqueued while handling the reads above.
         impl_->DrainAllOutbound();
+        impl_->LogNetworkStats(NowMilliseconds());
         for (auto& [socket, session] : impl_->sessions) {
             if (session.closing) disconnect.push_back(socket);
         }

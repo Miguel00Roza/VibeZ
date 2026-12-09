@@ -2,6 +2,7 @@
 
 #include "client/audio/BoundedQueue.hpp"
 #include "common/net/QualityStats.hpp"
+#include "common/net/RateMeter.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -79,6 +80,29 @@ struct ClientSession::Impl {
     audio::BlockingQueue<VideoJob> videoQueue{2};
     std::thread videoThread;
     std::atomic_bool videoStopping{};
+
+    // Phase 0 instrumentation: FPS/bitrate of the local video pipeline. The send
+    // meter is touched by the video thread and the receive meter by the network
+    // thread, so a single mutex covers both when the UI samples them.
+    mutable std::mutex mediaStatsMutex;
+    net::RateMeter videoSendMeter;
+    net::RateMeter videoReceiveMeter;
+
+    void RecordVideoSent(const std::size_t bytes) {
+        std::lock_guard lock(mediaStatsMutex);
+        videoSendMeter.Add(bytes);
+    }
+
+    void RecordVideoReceived(const std::size_t bytes) {
+        std::lock_guard lock(mediaStatsMutex);
+        videoReceiveMeter.Add(bytes);
+    }
+
+    void ResetMediaStats() {
+        std::lock_guard lock(mediaStatsMutex);
+        videoSendMeter.Reset();
+        videoReceiveMeter.Reset();
+    }
 
     static std::uint64_t VideoKey(const std::uint32_t sessionId, const std::uint32_t frameId) {
         return (static_cast<std::uint64_t>(sessionId) << 32) | frameId;
@@ -188,6 +212,7 @@ struct ClientSession::Impl {
             callback = videoCallback;
         }
         if (callback) callback(complete);
+        RecordVideoReceived(complete.data.size());
     }
 
     // Samples the receiver reports roughly once a second and adjusts the video
@@ -250,6 +275,7 @@ struct ClientSession::Impl {
                     : std::max(500000.0, EffectiveVideoBitrate());
 
                 auto nextSend = std::chrono::steady_clock::now();
+                std::size_t sentFragments = 0;
                 for (std::size_t index = 0; index < fragmentCount && !videoStopping.load(); ++index) {
                     const auto offset = index * fragmentBytes;
                     const auto bytes = std::min(fragmentBytes, job.payload.size() - offset);
@@ -258,6 +284,7 @@ struct ClientSession::Impl {
                                            std::span<const std::uint8_t>(job.payload.data() + offset, bytes))) {
                         break;
                     }
+                    ++sentFragments;
                     const auto duration = std::chrono::duration<double>(
                         static_cast<double>(bytes * 8) / bitrate);
                     nextSend += std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration);
@@ -269,6 +296,9 @@ struct ClientSession::Impl {
                         now = std::chrono::steady_clock::now();
                     }
                 }
+                // Count only complete frames: a partially queued frame would
+                // otherwise inflate the reported FPS while the viewer sees none.
+                if (sentFragments == fragmentCount) RecordVideoSent(job.payload.size());
             }
         });
     }
@@ -286,6 +316,7 @@ ClientSession::~ClientSession() { Stop(); }
 
 bool ClientSession::Start(const ClientSessionConfig& config, std::string& error) {
     Stop();
+    impl_->ResetMediaStats();
     impl_->config = config;
 
     std::string networkError;
@@ -468,7 +499,24 @@ void ClientSession::SetVideoBitrate(const double bitrateBps) noexcept {
 
 void ClientSession::SetForceTcpMedia(const bool force) { impl_->network.SetForceTcpMedia(force); }
 bool ClientSession::ForceTcpMedia() const noexcept { return impl_->network.ForceTcpMedia(); }
-NetworkSummary ClientSession::NetworkSnapshot() const { return impl_->network.Snapshot(); }
+NetworkSummary ClientSession::NetworkSnapshot() const {
+    auto summary = impl_->network.Snapshot();
+    const auto now = NowMilliseconds();
+    {
+        std::lock_guard lock(impl_->mediaStatsMutex);
+        const auto send = impl_->videoSendMeter.Take(now);
+        const auto receive = impl_->videoReceiveMeter.Take(now);
+        summary.media.framesSent = impl_->videoSendMeter.Events();
+        summary.media.framesReceived = impl_->videoReceiveMeter.Events();
+        summary.media.sendFps = send.eventsPerSecond;
+        summary.media.sendBytesPerSecond = send.bytesPerSecond;
+        summary.media.receiveFps = receive.eventsPerSecond;
+    }
+    // Sampled outside the stats lock: the video thread takes abrMutex before it
+    // records a sent frame, so nesting the two locks here could deadlock.
+    summary.media.targetBitrateBps = impl_->EffectiveVideoBitrate();
+    return summary;
+}
 
 bool ClientSession::RequestKeyframe(const std::uint32_t targetSessionId) {
     return impl_->network.RequestKeyframe(targetSessionId);

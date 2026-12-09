@@ -373,6 +373,12 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_outbound_queue_tests)
     add_test(NAME vibez_outbound_queue_tests COMMAND vibez_outbound_queue_tests)
 
+    # Time-normalized FPS/bitrate meter used by the network diagnostics panel.
+    add_executable(vibez_rate_meter_tests tests/RateMeterTests.cpp common/net/RateMeter.hpp)
+    target_include_directories(vibez_rate_meter_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_rate_meter_tests)
+    add_test(NAME vibez_rate_meter_tests COMMAND vibez_rate_meter_tests)
+
     if(VIBEZ_BUILD_SERVER)
         add_executable(vibez_server_config_tests tests/ServerConfigTests.cpp)
         target_link_libraries(vibez_server_config_tests PRIVATE vibez_server_config)

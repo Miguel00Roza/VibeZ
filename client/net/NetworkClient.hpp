@@ -4,6 +4,7 @@
 #include "common/protocol/Protocol.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,6 +39,18 @@ struct PeerNetworkStats {
     bool audio{};
 };
 
+// Counters that describe the local video pipeline. Filled in by ClientSession
+// on top of the transport snapshot; the network worker itself only owns the
+// queue/bytes half.
+struct MediaPipelineStats {
+    double targetBitrateBps{};
+    double sendFps{};
+    double sendBytesPerSecond{};
+    double receiveFps{};
+    std::uint64_t framesSent{};
+    std::uint64_t framesReceived{};
+};
+
 // Read-only view of the transport used by the statistics panel. It is sampled
 // from the worker-owned counters and never gates the media path.
 struct NetworkSummary {
@@ -51,6 +64,12 @@ struct NetworkSummary {
     std::uint64_t bytesReceived{};
     std::uint64_t nacksSent{};
     std::uint64_t retransmits{};
+    // Client-side TCP tunnel pressure. Always zero while UDP carries media.
+    std::size_t outboundQueueBytes{};
+    std::size_t outboundQueueMessages{};
+    std::uint64_t outboundDroppedMessages{};
+    std::uint64_t outboundDroppedBytes{};
+    MediaPipelineStats media;
     std::vector<PeerNetworkStats> peers;
 };
 

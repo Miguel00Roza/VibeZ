@@ -1287,6 +1287,13 @@ NetworkSummary NetworkClient::Snapshot() const {
     summary.bytesReceived = impl_->bytesReceived.load();
     summary.nacksSent = impl_->nacksSent.load();
     summary.retransmits = impl_->retransmits.load();
+    {
+        std::lock_guard lock(impl_->outboundMutex);
+        summary.outboundQueueBytes = impl_->outbound.Bytes();
+        summary.outboundQueueMessages = impl_->outbound.MessageCount();
+        summary.outboundDroppedMessages = impl_->outbound.DroppedMessages();
+        summary.outboundDroppedBytes = impl_->outbound.DroppedBytes();
+    }
     std::lock_guard lock(impl_->peersMutex);
     summary.peers.reserve(impl_->peers.size());
     for (const auto& [id, peer] : impl_->peers) {
