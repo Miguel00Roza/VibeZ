@@ -3,6 +3,7 @@
 #include "client/audio/BoundedQueue.hpp"
 #include "common/net/QualityStats.hpp"
 #include "common/net/RateMeter.hpp"
+#include "common/net/TokenBucketPacer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +24,11 @@ std::uint64_t NowMilliseconds() {
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+std::uint64_t NowMicroseconds() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 constexpr std::size_t kVideoPayloadBytes = 1200;
 // Reassembly is bounded by frames *and* bytes: an 8 MiB H.264 keyframe must
 // not let a misbehaving sender pin hundreds of megabytes of partial frames.
@@ -33,6 +39,10 @@ constexpr std::uint64_t kPendingVideoTimeoutMs = 2000;
 // into the socket. This keeps UDP buffers from overflowing and lets audio
 // share the link. The value can be changed at runtime from the sharing dialog.
 constexpr double kDefaultVideoBitrateBps = kVideoTargetBitrateBps;
+// A TCP media tunnel is reliable but head-of-line blocks. Keep screen traffic
+// modest there so voice and control stay responsive even on a slow uplink. The
+// value matches the encoder/pacer floor; both sides use OutgoingBitrate().
+constexpr double kTcpMediaVideoBitrateBps = 500000.0;
 } // namespace
 
 struct ClientSession::Impl {
@@ -241,6 +251,15 @@ struct ClientSession::Impl {
         return abr.TargetBps();
     }
 
+    // Target both the pacer and the encoder should use. ABR follows receiver
+    // reports; the reliable TCP tunnel is additionally capped so a head-of-line
+    // backlog cannot grow. Keeping this in one place prevents the encoder from
+    // producing 8 Mbps frames that the pacer then has to drop.
+    [[nodiscard]] double OutgoingBitrate() {
+        if (network.TcpMediaActive()) return kTcpMediaVideoBitrateBps;
+        return std::max(500000.0, EffectiveVideoBitrate());
+    }
+
     void StartVideoThread() {
         videoStopping.store(false);
         lastAbrMs = 0;
@@ -248,6 +267,7 @@ struct ClientSession::Impl {
         videoQueue.Clear();
         videoThread = std::thread([this] {
             const auto fragmentBytes = kVideoPayloadBytes;
+            net::TokenBucketPacer pacer;
             while (!videoStopping.load()) {
                 VideoJob job;
                 if (!videoQueue.WaitPop(job, std::chrono::milliseconds(100))) {
@@ -266,35 +286,33 @@ struct ClientSession::Impl {
                 std::uint8_t flags = job.keyframe ? protocol::kMediaFlagKeyframe : 0;
                 if (job.codec == VideoCodec::H264) flags |= protocol::kMediaFlagCodecH264;
                 if (job.codec == VideoCodec::JpegCompat) flags |= protocol::kMediaFlagCodecJpegCompat;
-                const auto transport = network.Snapshot();
-                // TCP preserves every byte and places media behind any queued
-                // video bytes. Cap screen traffic on that transport so the
-                // audio path has room and latency remains bounded.
-                const auto bitrate = transport.tcpMedia
-                    ? 400000.0
-                    : std::max(500000.0, EffectiveVideoBitrate());
+                const auto bitrate = OutgoingBitrate();
+                pacer.Configure(bitrate);
 
-                auto nextSend = std::chrono::steady_clock::now();
                 std::size_t sentFragments = 0;
                 for (std::size_t index = 0; index < fragmentCount && !videoStopping.load(); ++index) {
                     const auto offset = index * fragmentBytes;
                     const auto bytes = std::min(fragmentBytes, job.payload.size() - offset);
+
+                    // Token bucket instead of a strict per-fragment schedule: a
+                    // keyframe can spend the accumulated burst immediately while
+                    // the long-term rate still matches the target, so latency
+                    // stays bounded without starving the encoder.
+                    const double bits = static_cast<double>(bytes) * 8.0;
+                    for (;;) {
+                        const auto waitMicros = pacer.Reserve(bits, NowMicroseconds());
+                        if (waitMicros == 0) break;
+                        if (videoStopping.load()) break;
+                        const auto slice = std::min<std::uint64_t>(waitMicros, 2000);
+                        std::this_thread::sleep_for(std::chrono::microseconds(slice));
+                    }
+                    if (videoStopping.load()) break;
                     if (!network.SendVideo(nextVideoSequence.fetch_add(1), timestamp, flags, frameId,
                                            static_cast<std::uint16_t>(index), static_cast<std::uint16_t>(fragmentCount),
                                            std::span<const std::uint8_t>(job.payload.data() + offset, bytes))) {
                         break;
                     }
                     ++sentFragments;
-                    const auto duration = std::chrono::duration<double>(
-                        static_cast<double>(bytes * 8) / bitrate);
-                    nextSend += std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration);
-                    auto now = std::chrono::steady_clock::now();
-                    while (now < nextSend && !videoStopping.load()) {
-                        const auto remaining = nextSend - now;
-                        const auto slice = std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(2));
-                        std::this_thread::sleep_for(slice);
-                        now = std::chrono::steady_clock::now();
-                    }
                 }
                 // Count only complete frames: a partially queued frame would
                 // otherwise inflate the reported FPS while the viewer sees none.
@@ -499,6 +517,7 @@ void ClientSession::SetVideoBitrate(const double bitrateBps) noexcept {
 
 void ClientSession::SetForceTcpMedia(const bool force) { impl_->network.SetForceTcpMedia(force); }
 bool ClientSession::ForceTcpMedia() const noexcept { return impl_->network.ForceTcpMedia(); }
+double ClientSession::VideoBitrateTarget() const noexcept { return impl_->OutgoingBitrate(); }
 NetworkSummary ClientSession::NetworkSnapshot() const {
     auto summary = impl_->network.Snapshot();
     const auto now = NowMilliseconds();
@@ -514,7 +533,7 @@ NetworkSummary ClientSession::NetworkSnapshot() const {
     }
     // Sampled outside the stats lock: the video thread takes abrMutex before it
     // records a sent frame, so nesting the two locks here could deadlock.
-    summary.media.targetBitrateBps = impl_->EffectiveVideoBitrate();
+    summary.media.targetBitrateBps = impl_->OutgoingBitrate();
     return summary;
 }
 

@@ -67,6 +67,14 @@ void SetFrameRate(IMFMediaType* type, const int fps) {
     MFSetAttributeRatio(type, MF_MT_FRAME_RATE, static_cast<UINT32>(std::max(1, fps)), 1u);
 }
 
+// Rate-control buffer (VBV) in bits. A quarter second lets a keyframe burst
+// through without letting a backed-up encoder add hundreds of milliseconds of
+// latency, which is exactly what a WAN screen share does not want.
+std::uint32_t BufferBitsFor(const int bitrate) {
+    const auto bits = static_cast<std::uint64_t>(std::max(500000, bitrate)) / 4;
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(bits, 100000, 8u * 1024u * 1024u));
+}
+
 bool IsAsyncMft(IMFTransform* transform) {
     ComPtr<IMFAttributes> attributes;
     if (FAILED(transform->GetAttributes(&attributes)) || !attributes) return false;
@@ -338,6 +346,7 @@ struct H264Encoder::Impl {
             SetCodecUInt(codecApi.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
             SetCodecUInt(codecApi.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<std::uint32_t>(bitrate));
             SetCodecUInt(codecApi.Get(), CODECAPI_AVEncCommonMaxBitRate, static_cast<std::uint32_t>(bitrate));
+            SetCodecUInt(codecApi.Get(), CODECAPI_AVEncCommonBufferSize, BufferBitsFor(bitrate));
             SetCodecUInt(codecApi.Get(), CODECAPI_AVEncMPVGOPSize, static_cast<std::uint32_t>(std::max(1, fps) * 2));
             SetCodecUInt(codecApi.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             SetCodecBool(codecApi.Get(), CODECAPI_AVEncCommonLowLatency, true);
@@ -517,6 +526,7 @@ void H264Encoder::SetBitrate(const int bitrateBps) {
     impl_->bitrate = std::max(500000, bitrateBps);
     SetCodecUInt(impl_->codecApi.Get(), CODECAPI_AVEncCommonMeanBitRate, static_cast<std::uint32_t>(impl_->bitrate));
     SetCodecUInt(impl_->codecApi.Get(), CODECAPI_AVEncCommonMaxBitRate, static_cast<std::uint32_t>(impl_->bitrate));
+    SetCodecUInt(impl_->codecApi.Get(), CODECAPI_AVEncCommonBufferSize, BufferBitsFor(impl_->bitrate));
 }
 
 void H264Encoder::RequestKeyframe() noexcept {

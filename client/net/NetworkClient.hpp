@@ -135,6 +135,9 @@ public:
     // fallback when the UDP path is still unverified).
     void SetForceTcpMedia(bool force);
     [[nodiscard]] bool ForceTcpMedia() const noexcept;
+    // True while media travels inside the TCP control connection, whether the
+    // user forced it or the UDP probe/echo timed out. Read lock-free.
+    [[nodiscard]] bool TcpMediaActive() const noexcept;
     // True only after the server advertised H.264 in HelloAccepted. Media must
     // stay on JPEG when either side lacks the capability.
     [[nodiscard]] bool ServerSupportsH264() const noexcept;

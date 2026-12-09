@@ -1655,7 +1655,12 @@ void MainWindow::startShareEncodeWorker() {
             }
 
             const auto fps = job.fps > 0 ? job.fps : 10;
-            const auto bitrate = (std::max)(500000.0, job.bitrateMbps * 1000000.0);
+            // Follow the congestion-controlled target instead of the configured
+            // ceiling: on a backed-off link the encoder must not keep producing
+            // 8 Mbps frames that the pacer would only drop afterwards.
+            const auto ceiling = (std::max)(500000.0, job.bitrateMbps * 1000000.0);
+            const auto target = controller_ ? controller_->videoBitrateTarget() : ceiling;
+            const auto bitrate = std::clamp(target, 500000.0, ceiling);
             const auto budget = static_cast<std::size_t>(bitrate / 8.0 / fps * (job.keyframe ? 2.0 : 1.05));
             const auto frameLimit = (std::min)((std::max)(budget, static_cast<std::size_t>(12 * 1024)),
                                                vibez::protocol::kMaxVideoFrameBytes);
@@ -1763,11 +1768,13 @@ void MainWindow::captureScreenFrame() {
 
     const auto fps = shareFps_ > 0 ? shareFps_ : 10;
     const bool keyframe = forceKeyframe_;
-    const auto bitrate = (std::max)(500000.0, shareBitrateMbps_ * 1000000.0);
-    // The budget follows the configured bitrate exactly (plus a tiny margin)
-    // so the pacer never has more data queued than it can actually send. A
-    // global floor used to allow 64 KB frames against a 4 Mbps channel, which
-    // made the sender drop two thirds of the frames.
+    const auto ceiling = (std::max)(500000.0, shareBitrateMbps_ * 1000000.0);
+    const auto target = controller_ ? controller_->videoBitrateTarget() : ceiling;
+    const auto bitrate = std::clamp(target, 500000.0, ceiling);
+    // The budget follows the congestion-controlled target exactly (plus a tiny
+    // margin) so the pacer never has more data queued than it can actually
+    // send. A global floor used to allow 64 KB frames against a 4 Mbps
+    // channel, which made the sender drop two thirds of the frames.
     const auto budget = static_cast<std::size_t>(bitrate / 8.0 / fps * (keyframe ? 2.0 : 1.05));
     const auto frameLimit = (std::min)((std::max)(budget, static_cast<std::size_t>(12 * 1024)),
                                        vibez::protocol::kMaxVideoFrameBytes);
@@ -1825,17 +1832,20 @@ bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const i
     if (width < 16 || height < 16) return false;
 
     const int fps = (std::max)(1, configuredFps);
-    const int bitrate = (std::max)(500000, configuredBitrateMbps * 1000000);
+    const auto ceiling = (std::max)(500000.0, configuredBitrateMbps * 1000000.0);
+    const auto target = controller_ ? controller_->videoBitrateTarget() : ceiling;
+    const int bitrate = static_cast<int>(std::clamp(target, 500000.0, ceiling));
     const QSize size(width, height);
     if (!h264Encoder_ || h264EncodeSize_ != size) {
         h264Encoder_ = std::make_unique<vibez::video::H264Encoder>();
         if (!h264Encoder_->Initialize(width, height, fps, bitrate)) return false;
         h264EncodeSize_ = size;
         h264Encoder_->RequestKeyframe();
-    } else if (keyframe) {
-        h264Encoder_->RequestKeyframe();
     } else {
+        // Keep the MFT CBR target in sync with ABR/TCP backoff, including on a
+        // keyframe, otherwise a backed-off link keeps receiving full-rate IDRs.
         h264Encoder_->SetBitrate(bitrate);
+        if (keyframe) h264Encoder_->RequestKeyframe();
     }
 
     QImage frame = image;

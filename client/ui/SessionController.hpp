@@ -48,6 +48,8 @@ public:
     // read from the share encode worker (backed by an atomic).
     [[nodiscard]] bool companionNeeded() const;
     void setVideoBitrate(double bitrateBps);
+    // Congestion-controlled outgoing target (already includes the TCP cap).
+    [[nodiscard]] double videoBitrateTarget() const;
     // Forces media over the control connection instead of UDP. Useful when a
     // firewall blocks UDP but TCP works.
     void setForceTcpMedia(bool force);

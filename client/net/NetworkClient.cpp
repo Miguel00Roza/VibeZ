@@ -1265,6 +1265,7 @@ void NetworkClient::SetForceTcpMedia(const bool force) {
 }
 
 bool NetworkClient::ForceTcpMedia() const noexcept { return impl_->forceTcpMedia.load(); }
+bool NetworkClient::TcpMediaActive() const noexcept { return impl_->TcpMediaActive(); }
 
 bool NetworkClient::ServerSupportsH264() const noexcept {
     return impl_->negotiatedVersion.load() >= 5 &&

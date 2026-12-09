@@ -379,6 +379,12 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_rate_meter_tests)
     add_test(NAME vibez_rate_meter_tests COMMAND vibez_rate_meter_tests)
 
+    # Token bucket that paces screen video without a strict per-fragment delay.
+    add_executable(vibez_token_bucket_tests tests/TokenBucketPacerTests.cpp common/net/TokenBucketPacer.hpp)
+    target_include_directories(vibez_token_bucket_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_token_bucket_tests)
+    add_test(NAME vibez_token_bucket_tests COMMAND vibez_token_bucket_tests)
+
     if(VIBEZ_BUILD_SERVER)
         add_executable(vibez_server_config_tests tests/ServerConfigTests.cpp)
         target_link_libraries(vibez_server_config_tests PRIVATE vibez_server_config)

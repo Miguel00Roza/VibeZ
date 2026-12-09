@@ -100,6 +100,10 @@ public:
     // Paces outgoing video to this bitrate. The UI uses the same value to bound
     // each JPEG so the sender queue never has to drop frames.
     void SetVideoBitrate(double bitrateBps) noexcept;
+    // Current outgoing target after congestion control, including the cap used
+    // on the reliable TCP tunnel. Encoders should follow this instead of the
+    // user's ceiling so a backed-off link is not overflowed.
+    [[nodiscard]] double VideoBitrateTarget() const noexcept;
     bool RequestKeyframe(std::uint32_t targetSessionId);
     bool SendChat(const std::string& text);
     bool SendTyping();

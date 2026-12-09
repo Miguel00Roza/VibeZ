@@ -155,6 +155,10 @@ void SessionController::setVideoBitrate(const double bitrateBps) {
     if (session_) session_->SetVideoBitrate(bitrateBps);
 }
 
+double SessionController::videoBitrateTarget() const {
+    return session_ ? session_->VideoBitrateTarget() : vibez::client::kVideoTargetBitrateBps;
+}
+
 void SessionController::setForceTcpMedia(const bool force) {
     forceTcpMedia_ = force;
     if (session_) session_->SetForceTcpMedia(force);
