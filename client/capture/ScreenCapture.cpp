@@ -267,6 +267,15 @@ struct FrameState {
     QString failure;
 };
 
+// The frame notification is owned separately from the ScreenCapture instance:
+// a WinRT callback can still be running right after Stop() returns, and it must
+// never touch a destroyed `this`. Holding this through a shared_ptr keeps the
+// read side alive until the last in-flight callback finishes.
+struct FrameNotifier {
+    std::mutex mutex;
+    std::function<void()> onFrame;
+};
+
 struct ScreenCapture::Impl {
     std::thread thread;
     std::mutex stopMutex;
@@ -275,9 +284,7 @@ struct ScreenCapture::Impl {
     std::atomic_bool running{false};
     std::atomic_bool captureCursor{true};
     std::shared_ptr<FrameState> state;
-    // Read by the WGC callback thread, written from the UI thread.
-    std::mutex callbackMutex;
-    std::function<void()> onFrame;
+    std::shared_ptr<FrameNotifier> notifier = std::make_shared<FrameNotifier>();
 };
 
 namespace {
@@ -468,8 +475,9 @@ bool ScreenCapture::Start(const Source& source, const int fps, QString& error) {
                 } catch (...) {
                 }
 
-                token = pool.FrameArrived([this, state, winrtDevice](const capture_api::Direct3D11CaptureFramePool& sender,
-                                                               const winrt::Windows::Foundation::IInspectable&) {
+                token = pool.FrameArrived([notifier = impl_->notifier, state, winrtDevice](
+                                              const capture_api::Direct3D11CaptureFramePool& sender,
+                                              const winrt::Windows::Foundation::IInspectable&) {
                     auto frame = sender.TryGetNextFrame();
                     if (!frame) return;
 
@@ -515,8 +523,8 @@ bool ScreenCapture::Start(const Source& source, const int fps, QString& error) {
                     // wait for the lock it just released.
                     std::function<void()> notify;
                     {
-                        std::lock_guard callbackLock(impl_->callbackMutex);
-                        notify = impl_->onFrame;
+                        std::lock_guard callbackLock(notifier->mutex);
+                        notify = notifier->onFrame;
                     }
                     if (notify) notify();
                 });
@@ -642,8 +650,8 @@ bool ScreenCapture::CursorCapture() const { return !impl_ || impl_->captureCurso
 
 void ScreenCapture::SetFrameCallback(std::function<void()> callback) {
     if (!impl_) return;
-    std::lock_guard lock(impl_->callbackMutex);
-    impl_->onFrame = std::move(callback);
+    std::lock_guard lock(impl_->notifier->mutex);
+    impl_->notifier->onFrame = std::move(callback);
 }
 
 } // namespace vibez::capture

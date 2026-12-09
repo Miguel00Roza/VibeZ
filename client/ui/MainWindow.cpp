@@ -51,6 +51,7 @@
 #include <QMetaObject>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProgressBar>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -82,6 +83,18 @@ using vibez::ui::MemberView;
 namespace {
 
 using vibez::client::ConnectionState;
+
+// Wraps the decoder's BGRA buffer without another full-frame copy: QImage owns
+// the vector through its cleanup callback and frees it with the last copy of
+// the image. At 1080p this saves an 8 MB copy per decoded frame.
+QImage ImageFromBgra(std::vector<std::uint8_t>&& pixels, const int width, const int height) {
+    if (width <= 0 || height <= 0) return {};
+    const auto stride = static_cast<qsizetype>(width) * 4;
+    if (pixels.size() < static_cast<std::size_t>(stride) * static_cast<std::size_t>(height)) return {};
+    auto storage = new std::vector<std::uint8_t>(std::move(pixels));
+    return QImage(storage->data(), width, height, stride, QImage::Format_ARGB32,
+                  [](void* info) { delete static_cast<std::vector<std::uint8_t>*>(info); }, storage);
+}
 
 struct ComThreadScope {
     const HRESULT result{CoInitializeEx(nullptr, COINIT_MULTITHREADED)};
@@ -1511,9 +1524,14 @@ void MainWindow::toggleSharing(const bool sharing) {
         screenCapture_.SetCursorCapture(settings_.video.captureCursor);
         // WGC delivers frames already paced to the chosen FPS; asking the window
         // to encode as soon as one arrives removes up to a timer tick of latency
-        // from every frame. The call is marshalled back to the UI thread.
-        screenCapture_.SetFrameCallback([this] {
-            QMetaObject::invokeMethod(this, [this] { captureScreenFrame(); }, Qt::QueuedConnection);
+        // from every frame. The callback runs on a WinRT pool thread and may
+        // still be in flight while the window is torn down, so it marshals
+        // through the application object (which outlives every window) and
+        // re-checks the window on the UI thread.
+        screenCapture_.SetFrameCallback([guard = QPointer<MainWindow>(this)] {
+            QMetaObject::invokeMethod(qApp, [guard] {
+                if (guard) guard->captureScreenFrame();
+            }, Qt::QueuedConnection);
         });
         // H.264 needs an encoder MFT on this machine and a server that accepted
         // the capability. Otherwise the share silently stays on JPEG.
@@ -1663,8 +1681,9 @@ void MainWindow::startShareEncodeWorker() {
             if (shouldSkipFrame(image, job.keyframe)) continue;
 
             if (job.useH264 && !shareEncoderFailed_) {
-                if (sendH264Frame(image, job.keyframe, job.fps, job.bitrateMbps)) {
-                    lastShareSentAt_ = std::chrono::steady_clock::now();
+                const auto result = sendH264Frame(image, job.keyframe, job.fps, job.bitrateMbps);
+                if (result != ShareFrameResult::EncoderFailed) {
+                    if (result == ShareFrameResult::Sent) lastShareSentAt_ = std::chrono::steady_clock::now();
                     // The companion only feeds the browser and legacy clients.
                     // The server tells us when nobody needs it, so a channel of
                     // H.264-native peers stays bandwidth-cheap.
@@ -1814,8 +1833,9 @@ void MainWindow::captureScreenFrame() {
     if (shouldSkipFrame(image, forceKeyframe_)) return;
 
     if (h264Sharing_) {
-        if (sendH264Frame(image, forceKeyframe_, shareFps_, shareBitrateMbps_)) {
-            lastShareSentAt_ = std::chrono::steady_clock::now();
+        const auto result = sendH264Frame(image, forceKeyframe_, shareFps_, shareBitrateMbps_);
+        if (result != ShareFrameResult::EncoderFailed) {
+            if (result == ShareFrameResult::Sent) lastShareSentAt_ = std::chrono::steady_clock::now();
             forceKeyframe_ = false;
             maybeSendCompanion(image, shareMaxWidth_, shareJpegQuality_, shareFps_);
             return;
@@ -1885,14 +1905,14 @@ void MainWindow::captureScreenFrame() {
     }
 }
 
-bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const int configuredFps,
-                               const int configuredBitrateMbps) {
-    if (image.isNull()) return true;
+MainWindow::ShareFrameResult MainWindow::sendH264Frame(const QImage& image, const bool keyframe,
+                                                       const int configuredFps, const int configuredBitrateMbps) {
+    if (image.isNull()) return ShareFrameResult::Buffered;
     // H.264 needs even dimensions; the capture size is only cropped by at most
     // one pixel, which is invisible and keeps the encoder happy.
     const int width = image.width() - (image.width() % 2);
     const int height = image.height() - (image.height() % 2);
-    if (width < 16 || height < 16) return false;
+    if (width < 16 || height < 16) return ShareFrameResult::EncoderFailed;
 
     const int fps = (std::max)(1, configuredFps);
     const auto ceiling = (std::max)(500000.0, configuredBitrateMbps * 1000000.0);
@@ -1901,7 +1921,7 @@ bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const i
     const QSize size(width, height);
     if (!h264Encoder_ || h264EncodeSize_ != size) {
         h264Encoder_ = std::make_unique<vibez::video::H264Encoder>();
-        if (!h264Encoder_->Initialize(width, height, fps, bitrate)) return false;
+        if (!h264Encoder_->Initialize(width, height, fps, bitrate)) return ShareFrameResult::EncoderFailed;
         h264EncodeSize_ = size;
         h264Encoder_->RequestKeyframe();
     } else {
@@ -1919,17 +1939,19 @@ bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const i
     vibez::video::BgraToNv12(frame.constBits(), width, height, frame.bytesPerLine(), nv12);
 
     vibez::video::EncodedFrame encoded;
-    if (!h264Encoder_->Encode(nv12.data(), width, encoded)) return false;
-    if (encoded.data.empty()) return true; // buffered by the encoder; wait one tick
+    if (!h264Encoder_->Encode(nv12.data(), width, encoded)) return ShareFrameResult::EncoderFailed;
+    if (encoded.data.empty()) return ShareFrameResult::Buffered; // wait one tick
 
     const QByteArray payload(reinterpret_cast<const char*>(encoded.data.data()),
                              static_cast<qsizetype>(encoded.data.size()));
-    if (!controller_->sendScreenFrame(payload, encoded.keyframe || keyframe,
-                                      vibez::client::VideoCodec::H264)) {
-        return false;
+    // A failed enqueue is a transport problem (reconnect, congested queue), not
+    // an encoder problem: keep H.264 and retry on the next frame instead of
+    // downgrading the whole share to JPEG.
+    if (controller_->sendScreenFrame(payload, encoded.keyframe || keyframe,
+                                     vibez::client::VideoCodec::H264)) {
+        shareFrameBytes_ = payload.size();
     }
-    shareFrameBytes_ = payload.size();
-    return true;
+    return ShareFrameResult::Sent;
 }
 
 void MainWindow::maybeSendCompanion(const QImage& image, const int maxWidth, const int quality,
@@ -1982,13 +2004,21 @@ void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& 
                 }
             }
         }
+        bool dropped = false;
         {
             std::lock_guard lock(videoDecodeMutex_);
             if (videoDecodeStopping_) return;
-            if (videoDecodeQueue_.size() >= 2) videoDecodeQueue_.pop_front();
+            if (videoDecodeQueue_.size() >= 2) {
+                videoDecodeQueue_.pop_front();
+                dropped = true;
+            }
+            job.discontinuity = dropped;
             videoDecodeQueue_.push_back(std::move(job));
         }
         videoDecodeReady_.notify_one();
+        // The dropped frame may be the reference of everything that follows;
+        // ask for a keyframe instead of letting the decoder paint garbage.
+        if (dropped) requestKeyframeThrottled(senderId);
         return;
     }
 
@@ -2009,18 +2039,22 @@ void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& 
         }
         if (width > 0 && height > 0) h264Decoder_->SetStreamSize(width, height);
         vibez::video::DecodedFrame decoded;
-        if (!h264Decoder_->Decode(reinterpret_cast<const std::uint8_t*>(payload.constData()),
-                                  static_cast<std::size_t>(payload.size()), decoded)) {
+        const auto status = h264Decoder_->DecodeFrame(
+            reinterpret_cast<const std::uint8_t*>(payload.constData()),
+            static_cast<std::size_t>(payload.size()), decoded);
+        if (status == vibez::video::H264Decoder::DecodeStatus::Failed) {
             // Wait for the next keyframe instead of tearing the viewer down;
             // a single lost reference frame is normal on UDP. Let the JPEG
             // companion cover the gap until the encoder answers.
             lastH264FrameMs_ = 0;
-            controller_->requestKeyframe(senderId);
+            h264Decoder_->Reset();
+            requestKeyframeThrottled(senderId);
             return;
         }
-        image = QImage(decoded.bgra.data(), decoded.width, decoded.height, decoded.width * 4,
-                       QImage::Format_ARGB32)
-                    .copy();
+        // `Pending` only means the pipeline still owes a picture; asking for a
+        // keyframe here would make the sender emit an IDR on every tick.
+        if (status == vibez::video::H264Decoder::DecodeStatus::Pending) return;
+        image = ImageFromBgra(std::move(decoded.bgra), decoded.width, decoded.height);
         if (image.isNull()) {
             h264DecodeBroken_ = true;
             lastH264FrameMs_ = 0;
@@ -2046,6 +2080,11 @@ void MainWindow::startVideoDecodeWorker() {
     videoDecodeThread_ = std::thread([this] {
         [[maybe_unused]] const ComThreadScope com;
         std::unique_ptr<vibez::video::H264Decoder> decoder;
+        // After a lost frame, a stream switch or a queue overflow the reference
+        // chain is broken; decoding dependent frames would only paint garbage
+        // and delay the recovery. Stay idle until the sender's keyframe.
+        bool awaitingKeyframe = false;
+        quint32 decodeSender = 0;
         while (true) {
             VideoDecodeJob job;
             {
@@ -2057,26 +2096,49 @@ void MainWindow::startVideoDecodeWorker() {
             }
             if (job.reset) {
                 if (decoder) decoder->Reset();
+                awaitingKeyframe = true;
                 continue;
             }
 
             QImage image;
             bool failed = false;
             if (job.codec == static_cast<int>(vibez::client::VideoCodec::H264)) {
+                if (job.senderId != decodeSender) {
+                    decodeSender = job.senderId;
+                    if (decoder) decoder->Reset();
+                    awaitingKeyframe = true;
+                }
+                if (job.discontinuity) awaitingKeyframe = true;
+                // A non-keyframe cannot rebuild a broken chain; dropping it keeps
+                // the viewer on the last good picture instead of a glitch and
+                // saves the decode work until the IDR arrives.
+                if (awaitingKeyframe && !job.keyframe) continue;
+
                 if (!decoder) decoder = std::make_unique<vibez::video::H264Decoder>();
                 if (job.width > 0 && job.height > 0) decoder->SetStreamSize(job.width, job.height);
                 vibez::video::DecodedFrame decoded;
-                if (!decoder->Decode(reinterpret_cast<const std::uint8_t*>(job.payload.constData()),
-                                     static_cast<std::size_t>(job.payload.size()), decoded)) {
+                const auto status = decoder->DecodeFrame(
+                    reinterpret_cast<const std::uint8_t*>(job.payload.constData()),
+                    static_cast<std::size_t>(job.payload.size()), decoded);
+                if (status == vibez::video::H264Decoder::DecodeStatus::Failed) {
                     failed = true;
-                } else if (!decoded.bgra.empty() && decoded.width > 0 && decoded.height > 0) {
-                    image = QImage(decoded.bgra.data(), decoded.width, decoded.height, decoded.width * 4,
-                                   QImage::Format_ARGB32).copy();
+                    awaitingKeyframe = true;
+                    decoder->Reset();
+                } else if (status == vibez::video::H264Decoder::DecodeStatus::Frame) {
+                    awaitingKeyframe = false;
+                    image = ImageFromBgra(std::move(decoded.bgra), decoded.width, decoded.height);
                     failed = image.isNull();
                 }
+                // Pending: the decoder accepted the packet but still owes a
+                // picture. Not a failure; keep waiting for its output.
             } else if (!image.loadFromData(job.payload, "JPG")) {
                 failed = true;
             }
+
+            // Pending frames have no picture yet; skip the UI hop instead of
+            // queueing a no-op that would cost a round trip through the event
+            // loop.
+            if (image.isNull() && !failed) continue;
 
             QMetaObject::invokeMethod(this, [this, senderId = job.senderId, image = std::move(image),
                                              codec = job.codec, keyframe = job.keyframe, failed]() mutable {
@@ -2105,6 +2167,17 @@ void MainWindow::resetVideoDecodeWorker() {
     videoDecodeReady_.notify_one();
 }
 
+void MainWindow::requestKeyframeThrottled(const quint32 senderId) {
+    // Recovery after loss needs an IDR, but a damaged stream drops many frames
+    // in a row. Without this gate the viewer would ask for a keyframe on every
+    // frame and make the congestion worse.
+    constexpr qint64 kMinIntervalMs = 1000;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (lastKeyframeRequestMs_ > 0 && now - lastKeyframeRequestMs_ < kMinIntervalMs) return;
+    lastKeyframeRequestMs_ = now;
+    controller_->requestKeyframe(senderId);
+}
+
 void MainWindow::onDecodedVideoFrame(const quint32 senderId, QImage image, const int codec,
                                     const bool /*keyframe*/, const bool failed) {
     if (!streamViewer_ || senderId == 0 || senderId != viewingUserId_) return;
@@ -2112,7 +2185,7 @@ void MainWindow::onDecodedVideoFrame(const quint32 senderId, QImage image, const
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (failed && h264) {
         lastH264FrameMs_ = 0;
-        controller_->requestKeyframe(senderId);
+        requestKeyframeThrottled(senderId);
         return;
     }
     if (failed) return;
@@ -2272,6 +2345,7 @@ void MainWindow::openStreamViewer(const quint32 userId) {
     viewingUserId_ = userId;
     h264DecodeBroken_ = false;
     lastH264FrameMs_ = 0;
+    lastKeyframeRequestMs_ = 0;
     resetVideoDecodeWorker();
     streamViewer_->setSharers(SharingParticipants(users, controller_->sessionId()), userId);
     streamViewer_->setActive(userId, name);

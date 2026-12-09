@@ -131,12 +131,19 @@ private:
     // requested and the periodic refresh is not due. Keeps the encoder and the
     // uplink idle while the shared screen is static.
     bool shouldSkipFrame(const QImage& image, bool keyframe);
-    bool sendH264Frame(const QImage& image, bool keyframe, int fps, int bitrateMbps);
+    // `Buffered` means the encoder accepted the frame and still owes an access
+    // unit; `EncoderFailed` is the only state that justifies falling back to
+    // JPEG. A transport hiccup must never downgrade the whole share.
+    enum class ShareFrameResult { Sent, Buffered, EncoderFailed };
+    ShareFrameResult sendH264Frame(const QImage& image, bool keyframe, int fps, int bitrateMbps);
     void sendJpegCompanion(const QImage& image, int maxWidth, int quality);
     // Sends the JPEG companion at a rate that follows the server hint. Shared
     // by the encode worker and the timer fallback so both behave the same.
     void maybeSendCompanion(const QImage& image, int maxWidth, int quality, int captureFps);
     void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
+    // Requests an IDR at most once per second. Loss recovery needs it, but a
+    // burst of drops must not turn into a burst of keyframe requests.
+    void requestKeyframeThrottled(quint32 senderId);
     void startVideoDecodeWorker();
     void stopVideoDecodeWorker();
     void resetVideoDecodeWorker();
@@ -326,6 +333,9 @@ private:
         int width{};
         int height{};
         bool reset{};
+        // Set when frames were dropped before this one: the H.264 reference
+        // chain is broken, so the decoder waits for the next keyframe.
+        bool discontinuity{};
     };
     std::mutex videoDecodeMutex_;
     std::condition_variable videoDecodeReady_;
@@ -337,6 +347,10 @@ private:
     bool h264Sharing_{};
     bool h264DecodeBroken_{};
     qint64 lastH264FrameMs_{};
+    // Throttles automatic keyframe requests caused by loss; an unthrottled
+    // request per dropped frame would make a struggling decoder ask the sender
+    // for an IDR 30 times a second and worsen the congestion.
+    qint64 lastKeyframeRequestMs_{};
     // Touched by the encode worker and reset from the GUI thread when a share
     // starts, so it stays atomic.
     std::atomic<int> companionFrameCounter_{};

@@ -71,7 +71,17 @@ public:
     H264Decoder(const H264Decoder&) = delete;
     H264Decoder& operator=(const H264Decoder&) = delete;
 
-    bool Decode(const std::uint8_t* data, std::size_t size, DecodedFrame& out);
+    // Result of feeding one access unit. `Pending` means the MFT accepted the
+    // packet but still owes a picture (a pipeline delay, common in low-latency
+    // hardware decoders). Callers must not mistake it for a lost reference and
+    // request a keyframe on every tick.
+    enum class DecodeStatus { Frame, Pending, Failed };
+
+    DecodeStatus DecodeFrame(const std::uint8_t* data, std::size_t size, DecodedFrame& out);
+    // Convenience for tests and callers that only care about a picture.
+    bool Decode(const std::uint8_t* data, std::size_t size, DecodedFrame& out) {
+        return DecodeFrame(data, size, out) == DecodeStatus::Frame;
+    }
     void Reset();
     // Optional hint for decoders that reject an input type without a frame
     // size. The UI passes the resolver's announced share dimensions.

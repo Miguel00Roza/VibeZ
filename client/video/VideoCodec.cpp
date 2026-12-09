@@ -739,13 +739,14 @@ const std::string& H264Decoder::LastError() const noexcept {
     return impl_ ? impl_->error : empty;
 }
 
-bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, DecodedFrame& out) {
+H264Decoder::DecodeStatus H264Decoder::DecodeFrame(const std::uint8_t* data, const std::size_t size,
+                                                   DecodedFrame& out) {
     out = {};
-    if (data == nullptr || size == 0) return false;
+    if (data == nullptr || size == 0) return DecodeStatus::Failed;
     EnsureMediaFoundation();
     if (FAILED(gMediaFoundationResult)) {
         impl_->error = "Media Foundation is not available";
-        return false;
+        return DecodeStatus::Failed;
     }
     if (!impl_->transform) {
         MFT_REGISTER_TYPE_INFO input {MFMediaType_Video, MFVideoFormat_H264};
@@ -755,12 +756,12 @@ bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, Decod
         auto transform = CreateTransform(MFT_CATEGORY_VIDEO_DECODER, input, output, hardware, false, error);
         if (!transform) {
             impl_->error = error;
-            return false;
+            return DecodeStatus::Failed;
         }
         impl_->transform = std::move(transform);
         if (!impl_->Configure()) {
             impl_->Release();
-            return false;
+            return DecodeStatus::Failed;
         }
     }
     auto& state = *impl_;
@@ -768,9 +769,13 @@ bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, Decod
     ComPtr<IMFSample> sample;
     ComPtr<IMFMediaBuffer> buffer;
     const auto capacity = static_cast<DWORD>(std::max<std::size_t>(size, state.inputInfo.cbSize));
-    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(capacity, &buffer))) return false;
+    if (FAILED(MFCreateSample(&sample)) || FAILED(MFCreateMemoryBuffer(capacity, &buffer))) {
+        return DecodeStatus::Failed;
+    }
     BYTE* destination = nullptr;
-    if (FAILED(buffer->Lock(&destination, nullptr, nullptr)) || destination == nullptr) return false;
+    if (FAILED(buffer->Lock(&destination, nullptr, nullptr)) || destination == nullptr) {
+        return DecodeStatus::Failed;
+    }
     std::memcpy(destination, data, size);
     buffer->Unlock();
     buffer->SetCurrentLength(static_cast<DWORD>(size));
@@ -811,9 +816,12 @@ bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, Decod
     }
     if (FAILED(hr) && hr != MF_E_NOTACCEPTING) {
         state.error = "Decoder ProcessInput failed (" + HresultText(hr) + ")";
-        return false;
+        return DecodeStatus::Failed;
     }
 
+    // A broken stream is different from a decoder that simply still owes a
+    // picture: only the former justifies asking the sender for a keyframe.
+    bool hardError = false;
     for (;;) {
         MFT_OUTPUT_DATA_BUFFER output {};
         output.dwStreamID = 0;
@@ -835,6 +843,7 @@ bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, Decod
             ReleaseMftOutput(output, state.providesSamples);
             if (!state.SetOutputType()) {
                 state.error = "Decoder could not negotiate an output type";
+                hardError = true;
                 break;
             }
             continue;
@@ -842,6 +851,7 @@ bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, Decod
         if (FAILED(result)) {
             ReleaseMftOutput(output, state.providesSamples);
             state.error = "Decoder ProcessOutput failed (" + HresultText(result) + ")";
+            hardError = true;
             break;
         }
         if (output.pSample && state.outputWidth > 0) {
@@ -854,7 +864,8 @@ bool H264Decoder::Decode(const std::uint8_t* data, const std::size_t size, Decod
         }
         ReleaseMftOutput(output, state.providesSamples);
     }
-    return !out.Empty();
+    if (hardError && out.Empty()) return DecodeStatus::Failed;
+    return out.Empty() ? DecodeStatus::Pending : DecodeStatus::Frame;
 }
 
 } // namespace vibez::video
