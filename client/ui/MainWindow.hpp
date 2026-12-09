@@ -15,6 +15,7 @@
 #include <QString>
 
 #include <memory>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <atomic>
@@ -126,6 +127,10 @@ private:
     void captureScreenFrame();
     void startShareEncodeWorker();
     void stopShareEncodeWorker();
+    // True when the picture is identical to the last one sent, no keyframe was
+    // requested and the periodic refresh is not due. Keeps the encoder and the
+    // uplink idle while the shared screen is static.
+    bool shouldSkipFrame(const QImage& image, bool keyframe);
     bool sendH264Frame(const QImage& image, bool keyframe, int fps, int bitrateMbps);
     void sendJpegCompanion(const QImage& image, int maxWidth, int quality);
     // Sends the JPEG companion at a rate that follows the server hint. Shared
@@ -279,6 +284,11 @@ private:
     int shareBitrateMbps_{8};
     double shareEncodeScale_{1.0};
     qsizetype shareFrameBytes_{};
+    // Last picture handed to the encoder. A static screen is not re-encoded and
+    // re-sent on every tick; a periodic refresh keeps late viewers covered and
+    // a keyframe request always bypasses the check.
+    QImage lastShareImage_;
+    std::chrono::steady_clock::time_point lastShareSentAt_{};
     bool shareSystemAudio_{true};
     bool forceKeyframe_{};
     // WGC backend; `sharedScreen_` stays as the GDI fallback and as the monitor

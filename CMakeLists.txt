@@ -385,6 +385,12 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_token_bucket_tests)
     add_test(NAME vibez_token_bucket_tests COMMAND vibez_token_bucket_tests)
 
+    # Exact frame comparison used to skip re-encoding a static screen.
+    add_executable(vibez_frame_compare_tests tests/FrameCompareTests.cpp common/video/FrameCompare.hpp)
+    target_include_directories(vibez_frame_compare_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_frame_compare_tests)
+    add_test(NAME vibez_frame_compare_tests COMMAND vibez_frame_compare_tests)
+
     if(VIBEZ_BUILD_SERVER)
         add_executable(vibez_server_config_tests tests/ServerConfigTests.cpp)
         target_link_libraries(vibez_server_config_tests PRIVATE vibez_server_config)

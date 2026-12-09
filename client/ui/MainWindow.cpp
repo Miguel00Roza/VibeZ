@@ -14,6 +14,7 @@
 #include "client/ui/TrayController.hpp"
 #include "client/update/UpdateInstaller.hpp"
 #include "client/update/UpdateService.hpp"
+#include "common/video/FrameCompare.hpp"
 #include "VibeZVersion.hpp"
 
 #ifndef NOMINMAX
@@ -71,6 +72,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <string>
 
@@ -99,6 +101,11 @@ constexpr int kToggleDeafenHotkeyId = 0x56425A33;
 // frame now and then so a share does not waste upload bandwidth.
 constexpr int kCompanionActiveFps = 24;
 constexpr int kCompanionIdleFps = 1;
+
+// How often an unchanged screen is still sent. It keeps a late JPEG viewer and
+// a decoder that lost sync covered without paying for an identical frame at
+// the capture rate.
+constexpr int kStaticRefreshMs = 2000;
 
 QString StateText(const ConnectionState state) {
     switch (state) {
@@ -296,7 +303,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), controller_(new S
 }
 
 MainWindow::~MainWindow() {
-    stopShareEncodeWorker();
+    // Also stops the WGC capture callback before the window starts tearing down.
+    releaseCapture();
     stopVideoDecodeWorker();
     // Stop the worker threads and drop the UI connections before QObject
     // destroys the child controller, which emits state signals while stopping.
@@ -1494,11 +1502,19 @@ void MainWindow::toggleSharing(const bool sharing) {
         settings_.Save();
         shareEncodeScale_ = 1.0;
         shareFrameBytes_ = 0;
+        lastShareImage_ = {};
+        lastShareSentAt_ = {};
         companionFrameCounter_ = 0;
         h264DecodeBroken_ = false;
         h264EncodeSize_ = {};
         h264Encoder_.reset();
         screenCapture_.SetCursorCapture(settings_.video.captureCursor);
+        // WGC delivers frames already paced to the chosen FPS; asking the window
+        // to encode as soon as one arrives removes up to a timer tick of latency
+        // from every frame. The call is marshalled back to the UI thread.
+        screenCapture_.SetFrameCallback([this] {
+            QMetaObject::invokeMethod(this, [this] { captureScreenFrame(); }, Qt::QueuedConnection);
+        });
         // H.264 needs an encoder MFT on this machine and a server that accepted
         // the capability. Otherwise the share silently stays on JPEG.
         h264Sharing_ = settings_.video.preferH264 && vibez::video::H264Encoder::Available() &&
@@ -1606,9 +1622,14 @@ void MainWindow::toggleSharing(const bool sharing) {
 // already reset them (or that only want the devices released).
 void MainWindow::releaseCapture() {
     if (shareTimer_) shareTimer_->stop();
+    // Drop the capture callback before joining the capture thread so no frame
+    // can queue another encode after the share is gone.
+    screenCapture_.SetFrameCallback({});
     stopShareEncodeWorker();
     screenCapture_.Stop();
     sharedScreen_ = nullptr;
+    lastShareImage_ = {};
+    lastShareSentAt_ = {};
 }
 
 void MainWindow::startShareEncodeWorker() {
@@ -1636,9 +1657,14 @@ void MainWindow::startShareEncodeWorker() {
             }
             if (image.isNull()) continue;
             if (image.format() != QImage::Format_ARGB32) image = image.convertToFormat(QImage::Format_ARGB32);
+            // Re-encoding a picture that did not change only burns CPU and
+            // uplink; a keyframe request or the periodic refresh still goes
+            // through, so a late viewer is never left with a stale stage.
+            if (shouldSkipFrame(image, job.keyframe)) continue;
 
             if (job.useH264 && !shareEncoderFailed_) {
                 if (sendH264Frame(image, job.keyframe, job.fps, job.bitrateMbps)) {
+                    lastShareSentAt_ = std::chrono::steady_clock::now();
                     // The companion only feeds the browser and legacy clients.
                     // The server tells us when nobody needs it, so a channel of
                     // H.264-native peers stays bandwidth-cheap.
@@ -1694,7 +1720,9 @@ void MainWindow::startShareEncodeWorker() {
             shareEncodeScale_ = scale;
             if (jpeg.isEmpty() || jpeg.size() > static_cast<qsizetype>(frameLimit)) continue;
             shareFrameBytes_ = jpeg.size();
-            controller_->sendScreenFrame(jpeg, job.keyframe);
+            if (controller_->sendScreenFrame(jpeg, job.keyframe)) {
+                lastShareSentAt_ = std::chrono::steady_clock::now();
+            }
         }
     });
 }
@@ -1707,6 +1735,30 @@ void MainWindow::stopShareEncodeWorker() {
     }
     shareEncodeReady_.notify_all();
     if (shareEncodeThread_.joinable()) shareEncodeThread_.join();
+}
+
+// A static screen used to be re-encoded (and the browser re-fed) on every tick.
+// Detecting an identical picture keeps the encoder, the pacer and the uplink
+// idle; a keyframe request and the periodic refresh always go through.
+bool MainWindow::shouldSkipFrame(const QImage& image, const bool keyframe) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool refreshDue = lastShareSentAt_.time_since_epoch().count() == 0 ||
+                            now - lastShareSentAt_ >= std::chrono::milliseconds(kStaticRefreshMs);
+    const bool comparable = !keyframe && !refreshDue && !lastShareImage_.isNull() &&
+                            lastShareImage_.size() == image.size() &&
+                            lastShareImage_.format() == image.format();
+    if (comparable &&
+        vibez::video::SamePixels(lastShareImage_.constBits(), lastShareImage_.bytesPerLine(),
+                                 image.constBits(), image.bytesPerLine(), image.width(), image.height(),
+                                 image.depth() / 8)) {
+        return true;
+    }
+    // QImage is implicitly shared: this only retains the buffer, it is not a
+    // pixel copy. The send timestamp is updated only when a frame really goes
+    // out, so a failed send is retried on the next tick instead of waiting for
+    // the refresh interval.
+    lastShareImage_ = image;
+    return false;
 }
 
 void MainWindow::captureScreenFrame() {
@@ -1726,7 +1778,13 @@ void MainWindow::captureScreenFrame() {
 
     QImage image;
     if (screenCapture_.running()) {
-        if (!screenCapture_.TakeLatest(image)) return;
+        if (!screenCapture_.TakeLatest(image)) {
+            // The screen has not changed since the last tick. A keyframe was
+            // requested (a viewer joined or a decoder lost sync), so resend the
+            // last captured picture instead of leaving the viewer waiting for
+            // the next visible change.
+            if (!forceKeyframe_ || !screenCapture_.PeekLast(image)) return;
+        }
     } else {
         if (sharedScreen_ == nullptr) return;
         image = sharedScreen_->grabWindow(0).toImage();
@@ -1753,9 +1811,11 @@ void MainWindow::captureScreenFrame() {
     }
     if (image.isNull()) return;
     if (image.format() != QImage::Format_ARGB32) image = image.convertToFormat(QImage::Format_ARGB32);
+    if (shouldSkipFrame(image, forceKeyframe_)) return;
 
     if (h264Sharing_) {
         if (sendH264Frame(image, forceKeyframe_, shareFps_, shareBitrateMbps_)) {
+            lastShareSentAt_ = std::chrono::steady_clock::now();
             forceKeyframe_ = false;
             maybeSendCompanion(image, shareMaxWidth_, shareJpegQuality_, shareFps_);
             return;
@@ -1819,7 +1879,10 @@ void MainWindow::captureScreenFrame() {
     if (jpeg.isEmpty() || jpeg.size() > static_cast<qsizetype>(frameLimit)) return;
     shareFrameBytes_ = jpeg.size();
 
-    if (controller_->sendScreenFrame(jpeg, keyframe)) forceKeyframe_ = false;
+    if (controller_->sendScreenFrame(jpeg, keyframe)) {
+        forceKeyframe_ = false;
+        lastShareSentAt_ = std::chrono::steady_clock::now();
+    }
 }
 
 bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const int configuredFps,

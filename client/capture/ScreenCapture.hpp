@@ -7,6 +7,7 @@
 #include <QVector>
 
 #include <memory>
+#include <functional>
 
 namespace vibez::capture {
 
@@ -75,6 +76,12 @@ public:
     // supports it natively; the GDI fallback cannot draw it.
     void SetCursorCapture(bool enabled);
     [[nodiscard]] bool CursorCapture() const;
+
+    // Invoked from the capture thread whenever a fresh frame is stored, already
+    // rate-limited to the configured FPS. The caller must marshal to its own
+    // thread; the callback may outlive a Stop() call, so it must tolerate the
+    // capture being inactive.
+    void SetFrameCallback(std::function<void()> callback);
 
     [[nodiscard]] bool running() const;
     [[nodiscard]] bool usesWgc() const;
