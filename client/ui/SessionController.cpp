@@ -148,6 +148,8 @@ bool SessionController::sendScreenFrame(const QByteArray& payload, const bool ke
 
 bool SessionController::serverSupportsH264() const { return session_ && session_->ServerSupportsH264(); }
 
+bool SessionController::companionNeeded() const { return session_ ? session_->CompanionNeeded() : true; }
+
 void SessionController::setVideoBitrate(const double bitrateBps) {
     videoBitrateBps_ = bitrateBps;
     if (session_) session_->SetVideoBitrate(bitrateBps);

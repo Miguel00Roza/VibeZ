@@ -456,6 +456,8 @@ bool ClientSession::SendVideoFrame(const std::span<const std::uint8_t> payload, 
 
 bool ClientSession::ServerSupportsH264() const noexcept { return impl_->network.ServerSupportsH264(); }
 
+bool ClientSession::CompanionNeeded() const noexcept { return impl_->network.CompanionNeeded(); }
+
 void ClientSession::SetVideoBitrate(const double bitrateBps) noexcept {
     const auto ceiling = bitrateBps > 0.0 ? bitrateBps : kDefaultVideoBitrateBps;
     impl_->videoBitrateBps.store(ceiling);

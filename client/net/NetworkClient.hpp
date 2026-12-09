@@ -119,6 +119,10 @@ public:
     // True only after the server advertised H.264 in HelloAccepted. Media must
     // stay on JPEG when either side lacks the capability.
     [[nodiscard]] bool ServerSupportsH264() const noexcept;
+    // True while someone consumes the low-rate JPEG companion (web viewer or a
+    // legacy/non-H.264 peer). The server keeps this up to date; it stays true
+    // until the first hint arrives so old servers keep the browser working.
+    [[nodiscard]] bool CompanionNeeded() const noexcept;
     [[nodiscard]] std::uint16_t NegotiatedVersion() const noexcept;
     [[nodiscard]] NetworkSummary Snapshot() const;
 

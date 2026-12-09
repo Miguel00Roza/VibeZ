@@ -44,6 +44,9 @@ public:
     bool sendScreenFrame(const QByteArray& payload, bool keyframe = false,
                          vibez::client::VideoCodec codec = vibez::client::VideoCodec::Jpeg);
     [[nodiscard]] bool serverSupportsH264() const;
+    // Server hint: whether the JPEG companion still has a consumer. Safe to
+    // read from the share encode worker (backed by an atomic).
+    [[nodiscard]] bool companionNeeded() const;
     void setVideoBitrate(double bitrateBps);
     // Forces media over the control connection instead of UDP. Useful when a
     // firewall blocks UDP but TCP works.

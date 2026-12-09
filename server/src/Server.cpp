@@ -1,4 +1,5 @@
 #include "server/include/vibez/server/Server.hpp"
+#include "common/net/OutboundQueue.hpp"
 #include "common/net/SocketCompat.hpp"
 #include "common/protocol/Protocol.hpp"
 #include "server/src/ScreenStream.hpp"
@@ -21,6 +22,19 @@ constexpr std::uint32_t kLobbyChannel = 1;
 constexpr std::size_t kMaxChannels = 32;
 constexpr int kUdpSocketBufferBytes = 4 * 1024 * 1024;
 constexpr std::size_t kMaxDatagramsPerDrain = 512;
+// Bound the relay work per loop so draining one peer cannot starve reads. A
+// non-blocking socket accepts far less than this per call anyway.
+constexpr std::size_t kMaxBytesPerSessionDrain = 256 * 1024;
+constexpr std::size_t kMaxSendChunkBytes = 64 * 1024;
+// Roughly 150 ms of 8 Mbps video. Above this, queued video is dropped instead
+// of extending the latency of control and voice to a slow peer.
+constexpr std::size_t kSessionHighWaterBytes = 128 * 1024;
+constexpr std::size_t kSessionHardLimitBytes = 2 * 1024 * 1024;
+constexpr std::size_t kSessionMaxMessages = 8192;
+
+constexpr net::OutboundQueue::Config SessionQueueConfig() {
+    return net::OutboundQueue::Config{kSessionHighWaterBytes, kSessionHardLimitBytes, kSessionMaxMessages};
+}
 
 struct Channel { std::uint32_t id; std::string name; };
 struct Session {
@@ -44,17 +58,16 @@ struct Session {
     std::uint16_t protocolVersion{protocol::kProtocolVersion};
     std::uint32_t capabilities{};
     std::vector<std::uint8_t> received;
+    // Outgoing control/audio/video is queued per peer and drained with
+    // non-blocking writes. A slow WAN peer therefore never blocks the single
+    // relay loop (and, through it, the web viewer).
+    net::OutboundQueue outbound{SessionQueueConfig()};
+    // Set when the queue hit its hard limit, meaning the peer is gone.
+    bool closing{};
+    // Last CompanionHint value sent to a sharer (-1 = never sent). Used so the
+    // server only pushes the hint when the need actually changes.
+    int companionHint{-1};
 };
-
-bool SendAll(const net::SocketHandle socket, const std::vector<std::uint8_t>& bytes) {
-    std::size_t sent{};
-    while (sent < bytes.size()) {
-        const auto result = net::SendBytes(socket, bytes.data() + sent, bytes.size() - sent, net::SendFlags());
-        if (result <= 0) return false;
-        sent += static_cast<std::size_t>(result);
-    }
-    return true;
-}
 
 std::vector<std::uint8_t> ErrorPayload(const std::string& text) {
     protocol::Writer writer;
@@ -82,9 +95,56 @@ struct Server::Impl {
         sessions.erase(it);
     }
 
-    void Send(const Session& session, const ControlType type, const std::uint32_t requestId, const std::vector<std::uint8_t>& payload) {
+    // Frames a control message and queues it. Returns false when the peer is
+    // beyond its hard limit and must be disconnected.
+    bool Send(Session& session, const ControlType type, const std::uint32_t requestId, const std::vector<std::uint8_t>& payload) {
         const auto packet = protocol::EncodeControl({type, requestId, payload, session.protocolVersion});
-        if (!packet.empty()) SendAll(session.socket, packet);
+        if (packet.empty()) return true;
+        return Enqueue(session, net::OutboundQueue::Kind::Control, packet);
+    }
+
+    bool Enqueue(Session& session, const net::OutboundQueue::Kind kind, std::vector<std::uint8_t> packet) {
+        if (session.closing) return false;
+        if (packet.empty()) return true;
+        if (!session.outbound.Push(kind, std::move(packet))) {
+            session.closing = true;
+            return false;
+        }
+        return true;
+    }
+
+    // A relayed media datagram travels inside a TcpMedia control message but
+    // keeps its video/audio lane so the queue can drop video and protect voice.
+    bool SendTcpMedia(Session& session, const net::OutboundQueue::Kind kind, const std::vector<std::uint8_t>& payload) {
+        const auto packet = protocol::EncodeControl({ControlType::TcpMedia, 0, payload, session.protocolVersion});
+        if (packet.empty()) return true;
+        return Enqueue(session, kind, packet);
+    }
+
+    // Writes as much of the peer's queue as the kernel accepts, then stops.
+    // Non-blocking: a slow peer only builds a queue, never stalls the loop.
+    static void DrainOutbound(Session& session) {
+        std::size_t written = 0;
+        while (written < kMaxBytesPerSessionDrain) {
+            const std::uint8_t* data = nullptr;
+            std::size_t size = 0;
+            if (!session.outbound.Front(data, size)) return;
+            const auto chunk = static_cast<int>((std::min)(size, kMaxSendChunkBytes));
+            const auto result = net::SendBytes(session.socket, data, static_cast<std::size_t>(chunk), net::SendFlags());
+            if (result > 0) {
+                session.outbound.Advance(static_cast<std::size_t>(result));
+                written += static_cast<std::size_t>(result);
+                continue;
+            }
+            if (result == net::kSocketError && net::IsWouldBlock(net::LastSocketError())) return;
+            // A hard error means the peer is gone; the read side will notice.
+            session.closing = true;
+            return;
+        }
+    }
+
+    void DrainAllOutbound() {
+        for (auto& [socket, session] : sessions) DrainOutbound(session);
     }
 
     [[nodiscard]] Session* FindPeer(const Session& from, const std::uint32_t id) {
@@ -98,12 +158,12 @@ struct Server::Impl {
         return session.protocolVersion >= 5 && (session.capabilities & capability) != 0;
     }
 
-    void SendError(const Session& session, const std::uint32_t requestId, const std::string& text) {
+    void SendError(Session& session, const std::uint32_t requestId, const std::string& text) {
         Send(session, ControlType::Error, requestId, ErrorPayload(text));
     }
 
     void Broadcast(const ControlType type, const std::vector<std::uint8_t>& payload) {
-        for (const auto& [socket, session] : sessions) {
+        for (auto& [socket, session] : sessions) {
             if (session.authenticated) Send(session, type, 0, payload);
         }
     }
@@ -133,6 +193,35 @@ struct Server::Impl {
         SyncStreamSessions();
     }
 
+    // True when someone actually consumes the JPEG companion: a connected web
+    // viewer (browsers only decode MJPEG) or a peer in the same channel that did
+    // not negotiate H.264. H.264-native peers never need it.
+    [[nodiscard]] bool NeedsCompanion(const Session& session) const {
+        if (!session.sharing) return false;
+        if (web && web->Viewers() > 0) return true;
+        for (const auto& [socket, peer] : sessions) {
+            if (!peer.authenticated || peer.id == session.id || peer.channel != session.channel) continue;
+            if (!Supports(peer, protocol::kCapabilityH264)) return true;
+        }
+        return false;
+    }
+
+    // Pushes the companion hint to sharers when the need flips. Clients that do
+    // not advertise kCapabilityCompanionHint are skipped so older builds never
+    // receive an unknown control type.
+    void UpdateCompanionHints() {
+        for (auto& [socket, session] : sessions) {
+            if (!session.authenticated || !session.sharing) continue;
+            if (!Supports(session, protocol::kCapabilityCompanionHint)) continue;
+            const int value = NeedsCompanion(session) ? 1 : 0;
+            if (session.companionHint == value) continue;
+            session.companionHint = value;
+            protocol::Writer payload;
+            payload.U8(static_cast<std::uint8_t>(value));
+            Send(session, ControlType::ViewerHint, 0, payload.Data());
+        }
+    }
+
     [[nodiscard]] std::string ChannelName(const std::uint32_t id) const {
         const auto it = std::find_if(channels.begin(), channels.end(), [id](const Channel& channel) { return channel.id == id; });
         return it == channels.end() ? "Canal " + std::to_string(id) : it->name;
@@ -155,7 +244,7 @@ struct Server::Impl {
 
     void BroadcastChannel(const std::uint32_t channelId, const ControlType type,
                           const std::vector<std::uint8_t>& payload) {
-        for (const auto& [socket, session] : sessions) {
+        for (auto& [socket, session] : sessions) {
             if (session.authenticated && session.channel == channelId) Send(session, type, 0, payload);
         }
     }
@@ -386,7 +475,7 @@ struct Server::Impl {
             if (h264 && !recipientH264) continue;
             if (jpegCompat && recipientH264) continue;
             if (Supports(recipient, protocol::kCapabilityTcpMedia)) {
-                Send(recipient, ControlType::TcpMedia, 0, payload);
+                SendTcpMedia(recipient, net::OutboundQueue::Kind::Video, payload);
             } else {
                 net::SendToBytes(udpSocket, payload.data(), payload.size(), 0,
                                  reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
@@ -403,7 +492,7 @@ struct Server::Impl {
         for (auto& [socket, recipient] : sessions) {
             if (!recipient.authenticated || recipient.id == source.id || recipient.channel != source.channel) continue;
             if (Supports(recipient, protocol::kCapabilityTcpMedia)) {
-                Send(recipient, ControlType::TcpMedia, 0, payload);
+                SendTcpMedia(recipient, net::OutboundQueue::Kind::Audio, payload);
             } else {
                 net::SendToBytes(udpSocket, payload.data(), payload.size(), 0,
                                  reinterpret_cast<const sockaddr*>(&recipient.udpAddress),
@@ -634,6 +723,9 @@ bool Server::Run() {
     }
     net::SetSockOptInt(impl_->udpSocket, SOL_SOCKET, SO_RCVBUF, kUdpSocketBufferBytes);
     net::SetSockOptInt(impl_->udpSocket, SOL_SOCKET, SO_SNDBUF, kUdpSocketBufferBytes);
+    // Non-blocking UDP: a full send buffer drops a datagram instead of stalling
+    // the relay loop, which also feeds the web viewer.
+    net::SetNonBlocking(impl_->udpSocket);
     std::cout << "VibeZ server listening on TCP/UDP " << port_ << "\n";
     const auto addresses = net::LocalIpv4Addresses();
     if (addresses.empty()) {
@@ -669,31 +761,64 @@ bool Server::Run() {
     }
     while (!stop_.load()) {
         fd_set readable;
+        fd_set writable;
         FD_ZERO(&readable);
+        FD_ZERO(&writable);
         FD_SET(impl_->tcpListener, &readable);
         FD_SET(impl_->udpSocket, &readable);
         net::SocketHandle highest = (std::max)(impl_->tcpListener, impl_->udpSocket);
-        for (const auto& [socket, session] : impl_->sessions) {
+        bool anyWritable = false;
+        for (auto& [socket, session] : impl_->sessions) {
             FD_SET(socket, &readable);
             highest = (std::max)(highest, socket);
+            if (!session.outbound.Empty()) {
+                FD_SET(socket, &writable);
+                anyWritable = true;
+            }
         }
-        if (net::SelectReadableSet(&readable, highest, 200) == net::kSocketError) break;
+        if (net::SelectSets(&readable, anyWritable ? &writable : nullptr, highest, 200) == net::kSocketError) break;
         if (FD_ISSET(impl_->tcpListener, &readable)) {
             sockaddr_storage remote{};
             net::SocketLength size = sizeof(remote);
             const auto socket = ::accept(impl_->tcpListener, reinterpret_cast<sockaddr*>(&remote), &size);
-            if (socket != net::kInvalidSocket) impl_->sessions.emplace(socket, Session{socket, remote});
+            if (socket != net::kInvalidSocket) {
+                // Non-blocking sends keep one slow peer from stalling the whole
+                // relay; TCP_NODELAY avoids Nagle delaying voice and keyframes.
+                net::SetNonBlocking(socket);
+                net::SetSockOptInt(socket, IPPROTO_TCP, TCP_NODELAY, 1);
+                impl_->sessions.emplace(socket, Session{socket, remote});
+            }
         }
         if (FD_ISSET(impl_->udpSocket, &readable)) impl_->RelayMedia();
         std::vector<net::SocketHandle> disconnect;
         for (auto& [socket, session] : impl_->sessions) {
             if (!FD_ISSET(socket, &readable)) continue;
-            std::array<std::uint8_t, 4096> input{};
-            const int received = net::RecvBytes(socket, input.data(), input.size(), 0);
-            if (received <= 0) { disconnect.push_back(socket); continue; }
-            session.received.insert(session.received.end(), input.begin(), input.begin() + received);
-            while (true) { const auto message = protocol::TryReadControl(session.received); if (!message) break; impl_->HandleMessage(session, *message); }
+            bool keep = true;
+            for (int attempt = 0; attempt < 32 && keep; ++attempt) {
+                std::array<std::uint8_t, 4096> input{};
+                const int received = net::RecvBytes(socket, input.data(), input.size(), 0);
+                if (received > 0) {
+                    session.received.insert(session.received.end(), input.begin(), input.begin() + received);
+                    while (true) { const auto message = protocol::TryReadControl(session.received); if (!message) break; impl_->HandleMessage(session, *message); }
+                    continue;
+                }
+                if (received == net::kSocketError && net::IsWouldBlock(net::LastSocketError())) break;
+                keep = false;
+            }
+            if (!keep) disconnect.push_back(socket);
         }
+        // Re-evaluate who needs the JPEG companion (web viewer / legacy peer)
+        // before flushing, so a newly opened browser starts receiving frames
+        // on the next capture tick instead of waiting for a presence change.
+        impl_->UpdateCompanionHints();
+        // Flush queued replies/media. Draining every session each iteration
+        // also covers data enqueued while handling the reads above.
+        impl_->DrainAllOutbound();
+        for (auto& [socket, session] : impl_->sessions) {
+            if (session.closing) disconnect.push_back(socket);
+        }
+        std::sort(disconnect.begin(), disconnect.end());
+        disconnect.erase(std::unique(disconnect.begin(), disconnect.end()), disconnect.end());
         const bool hadDisconnect = !disconnect.empty();
         for (const auto socket : disconnect) impl_->CloseSession(socket);
         if (hadDisconnect) impl_->BroadcastPresence();

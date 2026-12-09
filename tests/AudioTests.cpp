@@ -57,7 +57,11 @@ int main() {
     CHECK(lostPacket && lostPacket->empty());
     CHECK(jitter.PopNext() == thirdPacket);
     CHECK(!jitter.PopNext());
-    CHECK(!jitter.Push(20, firstPacket));
+    // A gap larger than the buffer re-primes on the fresh packet instead of
+    // rejecting it forever (the stream would otherwise stay silent).
+    CHECK(jitter.Push(20, firstPacket));
+    CHECK(jitter.PopNext() == firstPacket);
+    CHECK(!jitter.PopNext());
 
     JitterBuffer wrappingJitter(4);
     CHECK(wrappingJitter.Push(UINT32_MAX - 1, firstPacket));

@@ -82,8 +82,15 @@ int SelectReadable(SocketHandle socket, int timeoutMs) noexcept;
 // but passing the real maximum keeps both implementations consistent.
 int SelectReadableSet(fd_set* set, SocketHandle highestSocket, int timeoutMs) noexcept;
 
+// Same as SelectReadableSet but also watches a writable set. Either set may be
+// null. Used by the server to resume queued non-blocking writes promptly.
+int SelectSets(fd_set* readSet, fd_set* writeSet, SocketHandle highestSocket, int timeoutMs) noexcept;
+
 bool SetRecvTimeout(SocketHandle socket, int milliseconds) noexcept;
 bool SetSendTimeout(SocketHandle socket, int milliseconds) noexcept;
+// Switches a socket between blocking and non-blocking mode. The server accepts
+// peers non-blocking so one slow client can never stall the relay loop.
+bool SetNonBlocking(SocketHandle socket, bool enabled = true) noexcept;
 bool SetSockOptInt(SocketHandle socket, int level, int option, int value) noexcept;
 bool SetReuseAddress(SocketHandle socket) noexcept;
 

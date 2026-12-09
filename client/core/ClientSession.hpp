@@ -94,6 +94,9 @@ public:
     // True when the connected server accepted the H.264 capability. Both sides
     // must advertise it: an old server relays only JPEG.
     [[nodiscard]] bool ServerSupportsH264() const noexcept;
+    // Whether the JPEG companion is currently consumed by a web viewer or a
+    // legacy peer (server hint). Safe to poll from the encode worker.
+    [[nodiscard]] bool CompanionNeeded() const noexcept;
     // Paces outgoing video to this bitrate. The UI uses the same value to bound
     // each JPEG so the sender queue never has to drop frames.
     void SetVideoBitrate(double bitrateBps) noexcept;

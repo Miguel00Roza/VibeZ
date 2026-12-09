@@ -6,6 +6,7 @@
 #include <cstring>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #endif
@@ -131,6 +132,10 @@ int SelectReadable(const SocketHandle socket, const int timeoutMs) noexcept {
 }
 
 int SelectReadableSet(fd_set* set, const SocketHandle highestSocket, const int timeoutMs) noexcept {
+    return SelectSets(set, nullptr, highestSocket, timeoutMs);
+}
+
+int SelectSets(fd_set* readSet, fd_set* writeSet, const SocketHandle highestSocket, const int timeoutMs) noexcept {
     timeval timeout{};
     timeval* timeoutPointer = nullptr;
     if (timeoutMs >= 0) {
@@ -140,10 +145,10 @@ int SelectReadableSet(fd_set* set, const SocketHandle highestSocket, const int t
     }
 #ifdef _WIN32
     (void)highestSocket;
-    return ::select(0, set, nullptr, nullptr, timeoutPointer);
+    return ::select(0, readSet, writeSet, nullptr, timeoutPointer);
 #else
     const int highest = highestSocket == kInvalidSocket ? 0 : static_cast<int>(highestSocket) + 1;
-    return ::select(highest, set, nullptr, nullptr, timeoutPointer);
+    return ::select(highest, readSet, writeSet, nullptr, timeoutPointer);
 #endif
 }
 
@@ -166,6 +171,18 @@ bool SetSendTimeout(const SocketHandle socket, const int milliseconds) noexcept 
 #else
     const timeval timeout{milliseconds / 1000, (milliseconds % 1000) * 1000};
     return ::setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+#endif
+}
+
+bool SetNonBlocking(const SocketHandle socket, const bool enabled) noexcept {
+#ifdef _WIN32
+    u_long mode = enabled ? 1UL : 0UL;
+    return ::ioctlsocket(socket, FIONBIO, &mode) != SOCKET_ERROR;
+#else
+    int flags = ::fcntl(socket, F_GETFL, 0);
+    if (flags < 0) return false;
+    flags = enabled ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return ::fcntl(socket, F_SETFL, flags) == 0;
 #endif
 }
 

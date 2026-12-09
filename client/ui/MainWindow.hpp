@@ -17,6 +17,7 @@
 #include <memory>
 #include <condition_variable>
 #include <deque>
+#include <atomic>
 #include <mutex>
 #include <thread>
 
@@ -127,6 +128,9 @@ private:
     void stopShareEncodeWorker();
     bool sendH264Frame(const QImage& image, bool keyframe, int fps, int bitrateMbps);
     void sendJpegCompanion(const QImage& image, int maxWidth, int quality);
+    // Sends the JPEG companion at a rate that follows the server hint. Shared
+    // by the encode worker and the timer fallback so both behave the same.
+    void maybeSendCompanion(const QImage& image, int maxWidth, int quality, int captureFps);
     void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
     void startVideoDecodeWorker();
     void stopVideoDecodeWorker();
@@ -323,7 +327,9 @@ private:
     bool h264Sharing_{};
     bool h264DecodeBroken_{};
     qint64 lastH264FrameMs_{};
-    int companionFrameCounter_{};
+    // Touched by the encode worker and reset from the GUI thread when a share
+    // starts, so it stays atomic.
+    std::atomic<int> companionFrameCounter_{};
     QSize h264EncodeSize_;
     // Announced sharing size, republished to the server after a reconnect.
     quint16 shareWidth_{};

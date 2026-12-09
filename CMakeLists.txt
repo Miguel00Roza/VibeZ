@@ -366,6 +366,13 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_quality_stats_tests)
     add_test(NAME vibez_quality_stats_tests COMMAND vibez_quality_stats_tests)
 
+    # Priority outbound queue shared by the server relay and the client TCP
+    # tunnel: video is droppable, control/audio are not.
+    add_executable(vibez_outbound_queue_tests tests/OutboundQueueTests.cpp common/net/OutboundQueue.hpp)
+    target_include_directories(vibez_outbound_queue_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_outbound_queue_tests)
+    add_test(NAME vibez_outbound_queue_tests COMMAND vibez_outbound_queue_tests)
+
     if(VIBEZ_BUILD_SERVER)
         add_executable(vibez_server_config_tests tests/ServerConfigTests.cpp)
         target_link_libraries(vibez_server_config_tests PRIVATE vibez_server_config)

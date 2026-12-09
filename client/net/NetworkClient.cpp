@@ -2,6 +2,7 @@
 
 #include "client/net/EventQueue.hpp"
 #include "common/ReconnectPolicy.hpp"
+#include "common/net/OutboundQueue.hpp"
 #include "common/net/QualityStats.hpp"
 
 #include <winsock2.h>
@@ -41,6 +42,10 @@ constexpr std::size_t kMaxTxVideoPackets = 512;
 constexpr std::uint64_t kTxVideoWindowMs = 2000;
 constexpr std::size_t kMaxNackPerPeer = 256;
 constexpr std::size_t kMaxNackPerMessage = 64;
+// Bound the work done per loop iteration so a large burst cannot starve the
+// receive side. A non-blocking socket accepts far less than this anyway.
+constexpr std::size_t kMaxBytesPerOutboundDrain = 256 * 1024;
+constexpr std::size_t kMaxOutboundChunkBytes = 64 * 1024;
 // A burst of missing fragments means the picture will stay broken until a fresh
 // intra frame arrives, so ask the sender for one (rate-limited per peer).
 constexpr std::size_t kSmartKeyframeThreshold = 8;
@@ -57,6 +62,19 @@ NetworkEvent MakeStateEvent(const ConnectionState value, const std::uint32_t att
     event.state = value;
     event.attempt = attempt;
     return event;
+}
+
+net::OutboundQueue::Config OutboundQueueConfig() {
+    net::OutboundQueue::Config config;
+    // The TCP tunnel carries fragmented H.264. Dropping individual fragments
+    // would corrupt a frame, so the byte budget leaves room for a maximum-size
+    // keyframe and relies on the existing frame-rate pacer and the encode-side
+    // queue to shed whole frames. Control/audio jump ahead of queued video, so
+    // a large video budget never delays voice.
+    config.highWaterBytes = protocol::kMaxVideoFrameBytes + 512 * 1024;
+    config.hardLimitBytes = 2 * protocol::kMaxVideoFrameBytes;
+    config.maxMessages = 16384;
+    return config;
 }
 
 int AddressLength(const sockaddr_storage& address) {
@@ -130,11 +148,11 @@ struct NetworkClient::Impl {
     std::atomic<std::uint32_t> serverCapabilities{};
     std::atomic_bool forceTcpMedia{};
     std::atomic_bool useTcpMedia{};
-    // Video yields between TCP media packets whenever an audio sender is
-    // waiting for the shared socket. TCP has unavoidable head-of-line delay,
-    // so keep each video write small and give the next write to voice first.
-    std::atomic_uint32_t audioSendWaiters{};
     std::atomic_bool udpVerified{};
+    // Until the server tells us otherwise, assume the JPEG companion is wanted
+    // (an old server never sends the hint). A v5 server flips this off as soon
+    // as it knows nobody needs the companion, saving upload bandwidth.
+    std::atomic_bool companionNeeded{true};
     std::atomic<std::uint64_t> lastUdpEchoMs{};
 
     mutable std::mutex socketMutex;
@@ -156,6 +174,13 @@ struct NetworkClient::Impl {
 
     std::mutex txMutex;
     std::deque<TxPacket> txVideoBuffer;
+
+    // TCP writes are queued instead of performed on the caller's thread. A slow
+    // peer can therefore never block the audio thread, the encode worker or the
+    // receive loop; the network thread drains the queue with non-blocking sends.
+    // Lock order: socketMutex before outboundMutex.
+    mutable std::mutex outboundMutex;
+    net::OutboundQueue outbound{OutboundQueueConfig()};
 
     std::mutex pingMutex;
     std::unordered_map<std::uint64_t, PingEntry> pendingPings;
@@ -212,26 +237,49 @@ struct NetworkClient::Impl {
         }
     }
 
-    bool SendTcp(const std::vector<std::uint8_t>& bytes) {
+    // Enqueues a fully framed message for the network thread. Never blocks: the
+    // socket is non-blocking and the bounded queue drops video under pressure.
+    bool EnqueueTcp(const net::OutboundQueue::Kind kind, std::vector<std::uint8_t> bytes) {
         if (bytes.empty()) return false;
-        std::lock_guard lock(socketMutex);
+        std::lock_guard socketLock(socketMutex);
         if (tcpSocket == INVALID_SOCKET) return false;
-        std::size_t sent = 0;
-        while (sent < bytes.size()) {
-            const auto remaining = static_cast<int>(bytes.size() - sent);
-            const int result = send(tcpSocket, reinterpret_cast<const char*>(bytes.data() + sent), remaining, 0);
+        std::lock_guard lock(outboundMutex);
+        return outbound.Push(kind, std::move(bytes));
+    }
+
+    [[nodiscard]] bool HasOutbound() const {
+        std::lock_guard lock(outboundMutex);
+        return !outbound.Empty();
+    }
+
+    // Drains queued TCP messages without ever blocking. Both locks are held for
+    // the duration so the front buffer cannot be reallocated while send() reads
+    // it, but send() on a non-blocking socket returns immediately.
+    void DrainOutbound() {
+        std::lock_guard socketLock(socketMutex);
+        if (tcpSocket == INVALID_SOCKET) return;
+        std::lock_guard lock(outboundMutex);
+        std::size_t written = 0;
+        while (written < kMaxBytesPerOutboundDrain) {
+            const std::uint8_t* data = nullptr;
+            std::size_t size = 0;
+            if (!outbound.Front(data, size)) return;
+            const auto chunk = static_cast<int>((std::min)(size, kMaxOutboundChunkBytes));
+            const int result = send(tcpSocket, reinterpret_cast<const char*>(data), chunk, 0);
             if (result > 0) {
-                sent += static_cast<std::size_t>(result);
+                outbound.Advance(static_cast<std::size_t>(result));
+                written += static_cast<std::size_t>(result);
                 continue;
             }
-            if (WSAGetLastError() != WSAEWOULDBLOCK) return false;
-            fd_set writable;
-            FD_ZERO(&writable);
-            FD_SET(tcpSocket, &writable);
-            timeval timeout{1, 0};
-            if (select(0, nullptr, &writable, nullptr, &timeout) <= 0) return false;
+            // WSAEWOULDBLOCK (or a zero-byte write) means the kernel buffer is
+            // full; the select() write set will tell us when to resume.
+            if (result == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
+                // A hard error means the connection is gone. Leave the queue
+                // intact so ResetSessionState() can clear it and Run() can
+                // reconnect.
+            }
+            return;
         }
-        return true;
     }
 
     bool SendUdp(const std::vector<std::uint8_t>& bytes) {
@@ -245,13 +293,13 @@ struct NetworkClient::Impl {
     // Sends a fully framed media datagram either as UDP or inside the TCP media
     // tunnel. The tunnel is a control message so it reuses the length-prefixed
     // framing and the authenticated control connection.
-    bool SendMediaPacket(const std::vector<std::uint8_t>& bytes) {
+    bool SendMediaPacket(const std::vector<std::uint8_t>& bytes, const bool video) {
         if (bytes.empty()) return false;
         if (TcpMediaActive()) {
             ControlMessage message{ControlType::TcpMedia, 0, bytes, negotiatedVersion.load()};
             const auto framed = protocol::EncodeControl(message);
             if (framed.empty()) return false;
-            if (!SendTcp(framed)) return false;
+            if (!EnqueueTcp(video ? net::OutboundQueue::Kind::Video : net::OutboundQueue::Kind::Audio, framed)) return false;
         } else {
             if (!SendUdp(bytes)) return false;
         }
@@ -263,7 +311,8 @@ struct NetworkClient::Impl {
         if (payload.size() > protocol::kMaxControlPayload) return false;
         const auto requestId = nextRequestId.fetch_add(1);
         const ControlMessage message{type, requestId, std::vector<std::uint8_t>(payload.begin(), payload.end())};
-        return SendTcp(protocol::EncodeControl(message));
+        const auto framed = protocol::EncodeControl(message);
+        return !framed.empty() && EnqueueTcp(net::OutboundQueue::Kind::Control, framed);
     }
 
     bool SendControlWorker(const ControlType type, const std::span<const std::uint8_t> payload) {
@@ -638,7 +687,7 @@ struct NetworkClient::Impl {
             }
         }
         for (const auto& copy : copies) {
-            if (SendMediaPacket(copy)) retransmits.fetch_add(1);
+            if (SendMediaPacket(copy, true)) retransmits.fetch_add(1);
         }
     }
 
@@ -667,8 +716,16 @@ struct NetworkClient::Impl {
         case ControlType::ReceiverReport: HandleReceiverReport(message); break;
         case ControlType::Nack: HandleNack(message); break;
         case ControlType::TcpMedia: HandleTcpMedia(message); break;
+        case ControlType::ViewerHint: HandleViewerHint(message); break;
         default: break;
         }
+    }
+
+    void HandleViewerHint(const ControlMessage& message) {
+        protocol::Reader reader(message.payload);
+        std::uint8_t needed{};
+        if (!reader.U8(needed) || needed > 1 || reader.Remaining() != 0) return;
+        companionNeeded.store(needed != 0);
     }
 
     void UpdateReceiveStats(const protocol::MediaHeader& header, const std::size_t payloadBytes,
@@ -976,16 +1033,26 @@ struct NetworkClient::Impl {
             }
             if (tcp == INVALID_SOCKET || udp == INVALID_SOCKET) return false;
 
+            DrainOutbound();
+
             fd_set readable;
             FD_ZERO(&readable);
             FD_SET(tcp, &readable);
             FD_SET(udp, &readable);
-            timeval timeout{0, 100000};
-            const int selected = select(0, &readable, nullptr, nullptr, &timeout);
+            fd_set writable;
+            FD_ZERO(&writable);
+            const bool wantsWrite = HasOutbound();
+            if (wantsWrite) FD_SET(tcp, &writable);
+            // With TCP media active voice shares the tunnel, so keep the poll
+            // interval short; a 100 ms sleep would become audible latency.
+            const bool tcpActive = TcpMediaActive();
+            timeval timeout{0, tcpActive || wantsWrite ? 5000 : 100000};
+            const int selected = select(0, &readable, wantsWrite ? &writable : nullptr, nullptr, &timeout);
             if (selected == SOCKET_ERROR) return false;
             if (selected == 0) continue;
 
             if (FD_ISSET(udp, &readable)) HandleMedia(udp);
+            if (wantsWrite && FD_ISSET(tcp, &writable)) DrainOutbound();
             if (FD_ISSET(tcp, &readable)) {
                 std::array<std::uint8_t, 8192> input{};
                 const int received = recv(tcp, reinterpret_cast<char*>(input.data()), static_cast<int>(input.size()), 0);
@@ -1003,6 +1070,7 @@ struct NetworkClient::Impl {
         serverCapabilities.store(0);
         useTcpMedia.store(false);
         udpVerified.store(false);
+        companionNeeded.store(true);
         lastUdpEchoMs.store(0);
         serverRttMs.store(-1.0);
         outboundLoss.store(0.0);
@@ -1016,6 +1084,10 @@ struct NetworkClient::Impl {
         {
             std::lock_guard lock(txMutex);
             txVideoBuffer.clear();
+        }
+        {
+            std::lock_guard lock(outboundMutex);
+            outbound.Clear();
         }
         {
             std::lock_guard lock(pingMutex);
@@ -1136,15 +1208,7 @@ bool NetworkClient::SendAudio(const std::uint32_t sequence, const std::uint64_t 
     if (headerBytes.empty()) return false;
     std::vector<std::uint8_t> packet = headerBytes;
     packet.insert(packet.end(), payload.begin(), payload.end());
-    struct AudioWaiter {
-        std::atomic_uint32_t& count;
-        explicit AudioWaiter(std::atomic_uint32_t& value) : count(value) {
-            count.fetch_add(1, std::memory_order_acq_rel);
-        }
-        ~AudioWaiter() { count.fetch_sub(1, std::memory_order_acq_rel); }
-    };
-    [[maybe_unused]] AudioWaiter waiter(impl_->audioSendWaiters);
-    return impl_->SendMediaPacket(packet);
+    return impl_->SendMediaPacket(packet, false);
 }
 
 bool NetworkClient::SendKeepalive() { return impl_->SendKeepaliveInternal(); }
@@ -1163,10 +1227,7 @@ bool NetworkClient::SendVideo(const std::uint32_t sequence, const std::uint64_t 
     std::vector<std::uint8_t> packet = headerBytes;
     packet.insert(packet.end(), payload.begin(), payload.end());
     impl_->StoreTxVideoPacket(sequence, packet);
-    while (impl_->TcpMediaActive() && impl_->audioSendWaiters.load(std::memory_order_acquire) != 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return impl_->SendMediaPacket(packet);
+    return impl_->SendMediaPacket(packet, true);
 }
 
 bool NetworkClient::RequestKeyframe(const std::uint32_t targetSessionId) {
@@ -1209,6 +1270,8 @@ bool NetworkClient::ServerSupportsH264() const noexcept {
     return impl_->negotiatedVersion.load() >= 5 &&
            (impl_->serverCapabilities.load() & protocol::kCapabilityH264) != 0;
 }
+
+bool NetworkClient::CompanionNeeded() const noexcept { return impl_->companionNeeded.load(); }
 
 std::uint16_t NetworkClient::NegotiatedVersion() const noexcept { return impl_->negotiatedVersion.load(); }
 

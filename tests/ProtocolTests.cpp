@@ -18,6 +18,8 @@ int main() {
     CHECK((kServerCapabilities & kCapabilityNack) != 0);
     CHECK((kClientCapabilities & kCapabilityH264) != 0);
     CHECK((kServerCapabilities & kCapabilityH264) != 0);
+    CHECK((kClientCapabilities & kCapabilityCompanionHint) != 0);
+    CHECK(static_cast<std::uint8_t>(ControlType::ViewerHint) > static_cast<std::uint8_t>(ControlType::TcpMedia));
 
     Writer payload;
     CHECK(payload.String("Miguel", 32));
@@ -50,6 +52,15 @@ int main() {
     std::vector<std::uint8_t> nackStream(nackEncoded.begin(), nackEncoded.end());
     const auto nackDecoded = TryReadControl(nackStream);
     CHECK(nackDecoded && nackDecoded->type == ControlType::Nack && nackDecoded->payload == nack.payload);
+
+    // The optional companion hint is just another capability-gated control
+    // message and must round-trip like any other v5 type.
+    ControlMessage hint{ControlType::ViewerHint, 0, {1}};
+    const auto hintEncoded = EncodeControl(hint);
+    CHECK(!hintEncoded.empty());
+    std::vector<std::uint8_t> hintStream(hintEncoded.begin(), hintEncoded.end());
+    const auto hintDecoded = TryReadControl(hintStream);
+    CHECK(hintDecoded && hintDecoded->type == ControlType::ViewerHint && hintDecoded->payload == hint.payload);
 
     auto invalid = encoded;
     invalid[0] = 0xFF; invalid[1] = 0xFF; invalid[2] = 0xFF; invalid[3] = 0xFF;

@@ -57,9 +57,13 @@ constexpr std::uint32_t kCapabilityNack = 1u << 1;
 constexpr std::uint32_t kCapabilityTcpMedia = 1u << 2;
 constexpr std::uint32_t kCapabilityAdaptiveBitrate = 1u << 3;
 constexpr std::uint32_t kCapabilityIpv6 = 1u << 4;
+// The peer understands ControlType::ViewerHint. The server only sends the hint
+// to clients that set it, so a low-rate JPEG companion can be skipped when no
+// web viewer or legacy peer needs it without disturbing older clients.
+constexpr std::uint32_t kCapabilityCompanionHint = 1u << 6;
 constexpr std::uint32_t kClientCapabilities =
     kCapabilityStats | kCapabilityNack | kCapabilityTcpMedia | kCapabilityAdaptiveBitrate | kCapabilityIpv6 |
-    kCapabilityH264;
+    kCapabilityH264 | kCapabilityCompanionHint;
 constexpr std::uint32_t kServerCapabilities = kClientCapabilities;
 
 enum class ControlType : std::uint8_t {
@@ -69,6 +73,11 @@ enum class ControlType : std::uint8_t {
     // v5: latency probe, receiver statistics, retransmission requests and the
     // length-prefixed media tunnel used when UDP is blocked.
     Ping = 15, Pong = 16, ReceiverReport = 17, Nack = 18, TcpMedia = 19,
+    // Optional (capability-gated) hint telling a sharer whether anyone needs
+    // the low-rate JPEG companion (web viewer or non-H.264 peer). It is only
+    // sent to clients that advertise kCapabilityCompanionHint, so older builds
+    // never see an unknown type and the protocol stays compatible.
+    ViewerHint = 20,
 };
 
 enum class MediaType : std::uint8_t { Audio = 1, Video = 2, Keepalive = 3 };

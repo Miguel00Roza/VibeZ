@@ -94,6 +94,12 @@ constexpr int kPushToTalkHotkeyId = 0x56425A31;
 constexpr int kToggleMuteHotkeyId = 0x56425A32;
 constexpr int kToggleDeafenHotkeyId = 0x56425A33;
 
+// JPEG companion cadence. The browser and legacy clients need a smooth stream
+// while a viewer is watching; when nobody consumes it we only send a token
+// frame now and then so a share does not waste upload bandwidth.
+constexpr int kCompanionActiveFps = 24;
+constexpr int kCompanionIdleFps = 1;
+
 QString StateText(const ConnectionState state) {
     switch (state) {
     case ConnectionState::Disconnected: return QStringLiteral("Desconectado");
@@ -1633,13 +1639,10 @@ void MainWindow::startShareEncodeWorker() {
 
             if (job.useH264 && !shareEncoderFailed_) {
                 if (sendH264Frame(image, job.keyframe, job.fps, job.bitrateMbps)) {
-                    // The compatibility stream is only for browser and older
-                    // clients; keep it sparse to preserve bandwidth for voice.
-                    const int interval = (std::max)(1, job.fps / 2);
-                    if (++companionFrameCounter_ >= interval) {
-                        companionFrameCounter_ = 0;
-                        sendJpegCompanion(image, job.maxWidth, job.jpegQuality);
-                    }
+                    // The companion only feeds the browser and legacy clients.
+                    // The server tells us when nobody needs it, so a channel of
+                    // H.264-native peers stays bandwidth-cheap.
+                    maybeSendCompanion(image, job.maxWidth, job.jpegQuality, job.fps);
                     continue;
                 }
                 shareEncoderFailed_ = true;
@@ -1749,16 +1752,7 @@ void MainWindow::captureScreenFrame() {
     if (h264Sharing_) {
         if (sendH264Frame(image, forceKeyframe_, shareFps_, shareBitrateMbps_)) {
             forceKeyframe_ = false;
-            // The browser viewer only decodes JPEG. Match the configured capture
-            // rate (up to 60 fps); dividing FPS by two here used that value as a
-            // frame count, which accidentally limited common presets to ~2 fps.
-            constexpr int companionFps = 60;
-            const int captureFps = (std::max)(1, shareFps_);
-            const int interval = (captureFps + companionFps - 1) / companionFps;
-            if (++companionFrameCounter_ >= interval) {
-                companionFrameCounter_ = 0;
-                sendJpegCompanion(image, shareMaxWidth_, shareJpegQuality_);
-            }
+            maybeSendCompanion(image, shareMaxWidth_, shareJpegQuality_, shareFps_);
             return;
         }
         h264Sharing_ = false;
@@ -1863,6 +1857,19 @@ bool MainWindow::sendH264Frame(const QImage& image, const bool keyframe, const i
     }
     shareFrameBytes_ = payload.size();
     return true;
+}
+
+void MainWindow::maybeSendCompanion(const QImage& image, const int maxWidth, const int quality,
+                                    const int captureFps) {
+    // Send every frame when the capture rate is already at or below the target;
+    // otherwise decimate so the companion never exceeds the target rate. The
+    // server hint flips between "a viewer needs this" and "nobody does".
+    const int target = controller_->companionNeeded() ? kCompanionActiveFps : kCompanionIdleFps;
+    const int fps = (std::max)(1, captureFps);
+    const int interval = (std::max)(1, (fps + target - 1) / target);
+    if (++companionFrameCounter_ < interval) return;
+    companionFrameCounter_ = 0;
+    sendJpegCompanion(image, maxWidth, quality);
 }
 
 void MainWindow::sendJpegCompanion(const QImage& image, const int configuredMaxWidth, const int configuredQuality) {

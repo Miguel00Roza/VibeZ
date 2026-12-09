@@ -5,7 +5,7 @@ namespace {
 constexpr std::size_t kControlHeaderSize = 4 + 2 + 1 + 4 + 4;
 
 bool IsControlType(const std::uint8_t value) {
-    return value >= static_cast<std::uint8_t>(ControlType::Hello) && value <= static_cast<std::uint8_t>(ControlType::TcpMedia);
+    return value >= static_cast<std::uint8_t>(ControlType::Hello) && value <= static_cast<std::uint8_t>(ControlType::ViewerHint);
 }
 bool IsMediaType(const std::uint8_t value) {
     return value == static_cast<std::uint8_t>(MediaType::Audio) ||

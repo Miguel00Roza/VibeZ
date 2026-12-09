@@ -26,7 +26,8 @@ std::uint16_t FindFreePort() {
     const auto port = BoundPort(socket); net::CloseSocket(socket); return port;
 }
 
-bool Connect(Client& client, const std::uint16_t port, const std::string& name) {
+bool Connect(Client& client, const std::uint16_t port, const std::string& name,
+             const std::uint32_t capabilities = 0) {
     client.tcp = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); client.udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (client.tcp == net::kInvalidSocket || client.udp == net::kInvalidSocket) { Close(client); return false; }
     sockaddr_in local{}; local.sin_family = AF_INET; local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -34,8 +35,16 @@ bool Connect(Client& client, const std::uint16_t port, const std::string& name) 
     sockaddr_in server{}; server.sin_family = AF_INET; server.sin_addr.s_addr = htonl(INADDR_LOOPBACK); server.sin_port = htons(port);
     if (::connect(client.tcp, reinterpret_cast<sockaddr*>(&server), sizeof(server)) == net::kSocketError) { Close(client); return false; }
     Writer hello; if (!hello.String(name, 32)) { Close(client); return false; } hello.U16(BoundPort(client.udp)); hello.String("", 128);
+    hello.U32(capabilities);
     if (!SendControl(client.tcp, {ControlType::Hello, 1, hello.Data()})) { Close(client); return false; }
     return true;
+}
+
+bool IsViewerHint(const ControlMessage& message, const bool expected) {
+    if (message.type != ControlType::ViewerHint) return false;
+    Reader reader(message.payload);
+    std::uint8_t need{};
+    return reader.U8(need) && reader.Remaining() == 0 && (need != 0) == expected;
 }
 
 bool ReceiveUntil(Client& client, const std::function<bool(const ControlMessage&)>& predicate) {
@@ -74,7 +83,7 @@ int main() {
     bool passed = false;
     const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (std::chrono::steady_clock::now() < connectDeadline) {
-        if (Connect(alice, port, "Alice")) { passed = true; break; }
+        if (Connect(alice, port, "Alice", kCapabilityH264 | kCapabilityCompanionHint)) { passed = true; break; }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     passed = passed && Connect(bob, port, "Bob");
@@ -92,6 +101,20 @@ int main() {
         fd_set readable; FD_ZERO(&readable); FD_SET(bob.udp, &readable);
         if (passed && net::SelectReadableSet(&readable, bob.udp, 3000) > 0) { std::array<std::uint8_t, 128> received{}; const int count = net::RecvBytes(bob.udp, received.data(), received.size()); const auto decoded = count > 0 ? DecodeMediaHeader(std::span<const std::uint8_t>(received.data(), static_cast<std::size_t>(count))) : std::nullopt; passed = decoded && decoded->sessionId == alice.id && decoded->payloadSize == 3; } else passed = false;
     }
+    // The server only asks a sharer for the JPEG companion while someone
+    // consumes it. Bob is a non-H.264 peer, so Alice (H.264 + hint capability)
+    // must be told to send it; once Bob leaves the hint turns back off.
+    if (passed) {
+        Writer sharing;
+        sharing.U8(1);
+        sharing.U16(640);
+        sharing.U16(480);
+        passed = SendControl(alice.tcp, {ControlType::SetSharing, 5, sharing.Data()});
+    }
+    if (passed) passed = ReceiveUntil(alice, [](const ControlMessage& m) { return IsViewerHint(m, true); });
+    if (passed) passed = SendControl(bob.tcp, {ControlType::LeaveChannel, 6, {}});
+    if (passed) passed = ReceiveUntil(alice, [](const ControlMessage& m) { return IsViewerHint(m, false); });
+
     Close(alice); Close(bob); server.RequestStop(); serverThread.join();
     if (!passed) { std::cerr << "Server integration test failed\n"; return 1; }
     std::cout << "Server integration test passed\n";
