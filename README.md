@@ -6,8 +6,8 @@ VibeZ é uma aplicação nativa para comunicação em tempo real. A fundação a
 
 | Produto | Arquivo | Tamanho |
 |---|---|---|
-| Cliente (voz + tela) | [VibeZ-Setup-0.8.2.exe](dist/VibeZ-Setup-0.8.2.exe) | 11,0 MiB |
-| Servidor | [VibeZServer-Setup-0.8.2.exe](dist/VibeZServer-Setup-0.8.2.exe) | 2,7 MiB |
+| Cliente (voz + tela) | [VibeZ-Setup-0.9.0.exe](dist/VibeZ-Setup-0.9.0.exe) | 11,3 MiB |
+| Servidor | [VibeZServer-Setup-0.9.0.exe](dist/VibeZServer-Setup-0.9.0.exe) | 2,8 MiB |
 
 Windows 10/11 x64. A instalação é por usuário e não pede administrador. Os instaladores não são assinados digitalmente: se o SmartScreen aparecer, use **Mais informações → Executar assim mesmo**.
 
@@ -18,9 +18,16 @@ A release oficial fica em [github.com/Miguel00Roza/VibeZ/releases](https://githu
 SHA256:
 
 ```text
-VibeZ-Setup-0.8.2.exe        SHA-256 2545ead18f51e5020cf2eacd53d46c9f7bf4fa995d1722e0dea17ec5e2becc0d
-VibeZServer-Setup-0.8.2.exe  SHA-256 fe23634bc22c98e83b52008a437b509a825b04d16d414e705c1debb3576f0c02
+VibeZ-Setup-0.9.0.exe        SHA-256 a93e2b72ea0f0b03198fe265652d22da70cfc4d08a4989c96a35a2d886c1e6d5
+VibeZServer-Setup-0.9.0.exe  SHA-256 3988861b5e78a13d50cdc55277739c26f945a44e65172c49ec8f14d25adefc62
 ```
+
+## Novidades da 0.9.0
+
+- **Compartilhamento mais fluido e resiliente**: fila de envio limitada e não bloqueante, controle adaptativo de bitrate, cadência orientada pela captura e recuperação após perda de quadros.
+- **Codificação H.264 acelerada pela GPU**: conversão de BGRA para NV12 na GPU reduz cópias e uso de CPU durante a captura.
+- **H.264 no visualizador web**: navegadores compatíveis decodificam a transmissão com WebCodecs, mantendo JPEG como alternativa.
+- **Diagnóstico de vídeo**: métricas de filas, bitrate, quadros descartados e FPS ajudam a identificar gargalos.
 
 ## Novidades da 0.8.1
 
