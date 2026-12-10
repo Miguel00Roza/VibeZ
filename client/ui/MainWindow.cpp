@@ -75,6 +75,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 using vibez::ui::MemberList;
@@ -94,6 +95,17 @@ QImage ImageFromBgra(std::vector<std::uint8_t>&& pixels, const int width, const 
     auto storage = new std::vector<std::uint8_t>(std::move(pixels));
     return QImage(storage->data(), width, height, stride, QImage::Format_ARGB32,
                   [](void* info) { delete static_cast<std::vector<std::uint8_t>*>(info); }, storage);
+}
+
+// Materialises a GPU NV12 frame as a QImage. Only used off the hot path: the
+// low-rate JPEG companion and the fallback when the encoder is unusable.
+QImage ImageFromNv12(const vibez::capture::Nv12Frame& frame) {
+    if (frame.Empty() || frame.stride < frame.width) return {};
+    const auto needed = static_cast<std::size_t>(frame.stride) * static_cast<std::size_t>(frame.height) * 3 / 2;
+    if (frame.bytes.size() < needed) return {};
+    std::vector<std::uint8_t> bgra;
+    vibez::video::Nv12ToBgra(frame.bytes.data(), frame.width, frame.height, frame.stride, bgra);
+    return ImageFromBgra(std::move(bgra), frame.width, frame.height);
 }
 
 struct ComThreadScope {
@@ -1516,6 +1528,8 @@ void MainWindow::toggleSharing(const bool sharing) {
         shareEncodeScale_ = 1.0;
         shareFrameBytes_ = 0;
         lastShareImage_ = {};
+        lastShareNv12_ = {};
+        nv12FallbackLogged_ = false;
         lastShareSentAt_ = {};
         companionFrameCounter_ = 0;
         h264DecodeBroken_ = false;
@@ -1537,6 +1551,11 @@ void MainWindow::toggleSharing(const bool sharing) {
         // the capability. Otherwise the share silently stays on JPEG.
         h264Sharing_ = settings_.video.preferH264 && vibez::video::H264Encoder::Available() &&
                        controller_->serverSupportsH264();
+        // The H.264 path converts BGRA to NV12 on the GPU and scales down there,
+        // so the encoder never touches the full monitor resolution. The JPEG
+        // share keeps the QImage path and never pays for the conversion.
+        screenCapture_.SetNv12MaxWidth(shareMaxWidth_);
+        screenCapture_.SetNv12Enabled(h264Sharing_);
         sharedScreen_ = nullptr;
 
         QString captureError;
@@ -1647,6 +1666,7 @@ void MainWindow::releaseCapture() {
     screenCapture_.Stop();
     sharedScreen_ = nullptr;
     lastShareImage_ = {};
+    lastShareNv12_ = {};
     lastShareSentAt_ = {};
 }
 
@@ -1670,6 +1690,45 @@ void MainWindow::startShareEncodeWorker() {
             }
 
             QImage image = job.image;
+            const auto nv12 = job.nv12;
+
+            // NV12 straight from the GPU feeds the encoder without the CPU
+            // colour conversion or the extra full-frame copy. The static check
+            // runs on the raw planes, before any encoding work is spent.
+            if (nv12 && !nv12->Empty() && job.useH264 && !shareEncoderFailed_) {
+                if (shouldSkipFrameNv12(nv12, job.keyframe)) continue;
+                const auto result = sendH264FrameNv12(*nv12, job.keyframe, job.fps, job.bitrateMbps);
+                if (result != ShareFrameResult::EncoderFailed) {
+                    if (result == ShareFrameResult::Sent) {
+                        lastShareSentAt_ = std::chrono::steady_clock::now();
+                    } else {
+                        // The encoder still owes a picture; do not let the static
+                        // check swallow the next frame before it can be flushed.
+                        lastShareNv12_.reset();
+                    }
+                    // The companion only feeds the browser and legacy clients.
+                    // The server tells us when nobody needs it, so a channel of
+                    // H.264-native peers stays bandwidth-cheap.
+                    maybeSendCompanionNv12(*nv12, job.jpegQuality, job.fps);
+                    continue;
+                }
+                // The encoder rejected the frame: drop to JPEG for the rest of
+                // the share. The NV12 buffer seeds the fallback so the capture
+                // round-trip is not lost.
+                shareEncoderFailed_ = true;
+                h264Encoder_.reset();
+                h264EncodeSize_ = {};
+                image = ImageFromNv12(*nv12);
+                QMetaObject::invokeMethod(this, [this] {
+                    h264Sharing_ = false;
+                    appendLog(QStringLiteral("Encoder H.264 indisponível; continuando em JPEG."));
+                }, Qt::QueuedConnection);
+            } else if (nv12 && !nv12->Empty() && image.isNull()) {
+                // H.264 was turned off mid-share but the capture still delivers
+                // NV12; materialise one picture so the JPEG path can carry on.
+                image = ImageFromNv12(*nv12);
+            }
+
             if (job.maxWidth > 0 && image.width() > job.maxWidth) {
                 image = image.scaledToWidth(job.maxWidth, Qt::SmoothTransformation);
             }
@@ -1683,7 +1742,11 @@ void MainWindow::startShareEncodeWorker() {
             if (job.useH264 && !shareEncoderFailed_) {
                 const auto result = sendH264Frame(image, job.keyframe, job.fps, job.bitrateMbps);
                 if (result != ShareFrameResult::EncoderFailed) {
-                    if (result == ShareFrameResult::Sent) lastShareSentAt_ = std::chrono::steady_clock::now();
+                    if (result == ShareFrameResult::Sent) {
+                        lastShareSentAt_ = std::chrono::steady_clock::now();
+                    } else {
+                        lastShareImage_ = {};
+                    }
                     // The companion only feeds the browser and legacy clients.
                     // The server tells us when nobody needs it, so a channel of
                     // H.264-native peers stays bandwidth-cheap.
@@ -1695,7 +1758,7 @@ void MainWindow::startShareEncodeWorker() {
                 h264EncodeSize_ = {};
                 QMetaObject::invokeMethod(this, [this] {
                     h264Sharing_ = false;
-                    appendLog(QStringLiteral("Encoder H.264 indisponÃ­vel; continuando em JPEG."));
+                    appendLog(QStringLiteral("Encoder H.264 indisponível; continuando em JPEG."));
                 }, Qt::QueuedConnection);
             }
 
@@ -1777,6 +1840,27 @@ bool MainWindow::shouldSkipFrame(const QImage& image, const bool keyframe) {
     // out, so a failed send is retried on the next tick instead of waiting for
     // the refresh interval.
     lastShareImage_ = image;
+    lastShareNv12_.reset();
+    return false;
+}
+
+// NV12 counterpart of shouldSkipFrame. The GPU buffer is already shared, so
+// retaining it costs nothing beyond keeping one frame alive; comparing the whole
+// plane set also catches a colour-only change that the luma would hide.
+bool MainWindow::shouldSkipFrameNv12(const vibez::capture::Nv12FramePtr& frame, const bool keyframe) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool refreshDue = lastShareSentAt_.time_since_epoch().count() == 0 ||
+                            now - lastShareSentAt_ >= std::chrono::milliseconds(kStaticRefreshMs);
+    const bool comparable = !keyframe && !refreshDue && lastShareNv12_ && !lastShareNv12_->Empty() &&
+                            lastShareNv12_->width == frame->width &&
+                            lastShareNv12_->height == frame->height &&
+                            lastShareNv12_->bytes.size() == frame->bytes.size();
+    if (comparable && std::memcmp(lastShareNv12_->bytes.data(), frame->bytes.data(),
+                                  frame->bytes.size()) == 0) {
+        return true;
+    }
+    lastShareNv12_ = frame;
+    lastShareImage_ = {};
     return false;
 }
 
@@ -1796,13 +1880,26 @@ void MainWindow::captureScreenFrame() {
     }
 
     QImage image;
+    vibez::capture::Nv12FramePtr nv12;
     if (screenCapture_.running()) {
-        if (!screenCapture_.TakeLatest(image)) {
-            // The screen has not changed since the last tick. A keyframe was
-            // requested (a viewer joined or a decoder lost sync), so resend the
-            // last captured picture instead of leaving the viewer waiting for
-            // the next visible change.
-            if (!forceKeyframe_ || !screenCapture_.PeekLast(image)) return;
+        // The GPU NV12 path is preferred when enabled; when the driver refused
+        // it (or the source is a region) the QImage fallback takes over
+        // transparently for the next frames.
+        if (screenCapture_.Nv12Enabled()) {
+            const bool fresh = screenCapture_.TakeLatestNv12(nv12);
+            // A keyframe was requested (a viewer joined or a decoder lost sync):
+            // resend the last NV12 frame instead of waiting for a visible change.
+            if (!fresh && forceKeyframe_) screenCapture_.PeekLastNv12(nv12);
+            if (nv12 && nv12->Empty()) nv12.reset();
+        }
+        if (!nv12) {
+            if (!screenCapture_.TakeLatest(image)) {
+                if (!forceKeyframe_ || !screenCapture_.PeekLast(image)) return;
+            }
+            if (screenCapture_.Nv12Enabled() && screenCapture_.Nv12Failed() && !nv12FallbackLogged_) {
+                nv12FallbackLogged_ = true;
+                appendLog(QStringLiteral("Conversão NV12 na GPU indisponível; usando o caminho BGRA."));
+            }
         }
     } else {
         if (sharedScreen_ == nullptr) return;
@@ -1810,8 +1907,15 @@ void MainWindow::captureScreenFrame() {
         if (image.isNull()) return;
     }
     if (shareEncodeThread_.joinable()) {
-        ShareEncodeJob job{image, forceKeyframe_, h264Sharing_, shareFps_, shareJpegQuality_,
-                           shareMaxWidth_, shareBitrateMbps_};
+        ShareEncodeJob job;
+        job.image = image;
+        job.nv12 = nv12;
+        job.keyframe = forceKeyframe_;
+        job.useH264 = h264Sharing_;
+        job.fps = shareFps_;
+        job.jpegQuality = shareJpegQuality_;
+        job.maxWidth = shareMaxWidth_;
+        job.bitrateMbps = shareBitrateMbps_;
         forceKeyframe_ = false;
         {
             std::lock_guard lock(shareEncodeMutex_);
@@ -1825,6 +1929,9 @@ void MainWindow::captureScreenFrame() {
         shareEncodeReady_.notify_one();
         return;
     }
+    // No encode worker (unexpected during a share): materialise one picture so
+    // the synchronous path below still works with the NV12 capture.
+    if (nv12 && image.isNull()) image = ImageFromNv12(*nv12);
     if (shareMaxWidth_ > 0 && image.width() > shareMaxWidth_) {
         image = image.scaledToWidth(shareMaxWidth_, Qt::SmoothTransformation);
     }
@@ -1835,7 +1942,11 @@ void MainWindow::captureScreenFrame() {
     if (h264Sharing_) {
         const auto result = sendH264Frame(image, forceKeyframe_, shareFps_, shareBitrateMbps_);
         if (result != ShareFrameResult::EncoderFailed) {
-            if (result == ShareFrameResult::Sent) lastShareSentAt_ = std::chrono::steady_clock::now();
+            if (result == ShareFrameResult::Sent) {
+                lastShareSentAt_ = std::chrono::steady_clock::now();
+            } else {
+                lastShareImage_ = {};
+            }
             forceKeyframe_ = false;
             maybeSendCompanion(image, shareMaxWidth_, shareJpegQuality_, shareFps_);
             return;
@@ -1905,6 +2016,42 @@ void MainWindow::captureScreenFrame() {
     }
 }
 
+bool MainWindow::prepareH264Encoder(const int width, const int height, const int configuredFps,
+                                    const int configuredBitrateMbps, const bool keyframe) {
+    const int fps = (std::max)(1, configuredFps);
+    const auto ceiling = (std::max)(500000.0, configuredBitrateMbps * 1000000.0);
+    const auto target = controller_ ? controller_->videoBitrateTarget() : ceiling;
+    const int bitrate = static_cast<int>(std::clamp(target, 500000.0, ceiling));
+    const QSize size(width, height);
+    if (!h264Encoder_ || h264EncodeSize_ != size) {
+        h264Encoder_ = std::make_unique<vibez::video::H264Encoder>();
+        if (!h264Encoder_->Initialize(width, height, fps, bitrate)) return false;
+        h264EncodeSize_ = size;
+        h264Encoder_->RequestKeyframe();
+    } else {
+        // Keep the MFT CBR target in sync with ABR/TCP backoff, including on a
+        // keyframe, otherwise a backed-off link keeps receiving full-rate IDRs.
+        h264Encoder_->SetBitrate(bitrate);
+        if (keyframe) h264Encoder_->RequestKeyframe();
+    }
+    return true;
+}
+
+MainWindow::ShareFrameResult MainWindow::publishEncoded(vibez::video::EncodedFrame& encoded,
+                                                        const bool keyframe) {
+    if (encoded.data.empty()) return ShareFrameResult::Buffered; // wait one tick
+    const QByteArray payload(reinterpret_cast<const char*>(encoded.data.data()),
+                             static_cast<qsizetype>(encoded.data.size()));
+    // A failed enqueue is a transport problem (reconnect, congested queue), not
+    // an encoder problem: keep H.264 and retry on the next frame instead of
+    // downgrading the whole share to JPEG.
+    if (controller_->sendScreenFrame(payload, encoded.keyframe || keyframe,
+                                     vibez::client::VideoCodec::H264)) {
+        shareFrameBytes_ = payload.size();
+    }
+    return ShareFrameResult::Sent;
+}
+
 MainWindow::ShareFrameResult MainWindow::sendH264Frame(const QImage& image, const bool keyframe,
                                                        const int configuredFps, const int configuredBitrateMbps) {
     if (image.isNull()) return ShareFrameResult::Buffered;
@@ -1913,22 +2060,8 @@ MainWindow::ShareFrameResult MainWindow::sendH264Frame(const QImage& image, cons
     const int width = image.width() - (image.width() % 2);
     const int height = image.height() - (image.height() % 2);
     if (width < 16 || height < 16) return ShareFrameResult::EncoderFailed;
-
-    const int fps = (std::max)(1, configuredFps);
-    const auto ceiling = (std::max)(500000.0, configuredBitrateMbps * 1000000.0);
-    const auto target = controller_ ? controller_->videoBitrateTarget() : ceiling;
-    const int bitrate = static_cast<int>(std::clamp(target, 500000.0, ceiling));
-    const QSize size(width, height);
-    if (!h264Encoder_ || h264EncodeSize_ != size) {
-        h264Encoder_ = std::make_unique<vibez::video::H264Encoder>();
-        if (!h264Encoder_->Initialize(width, height, fps, bitrate)) return ShareFrameResult::EncoderFailed;
-        h264EncodeSize_ = size;
-        h264Encoder_->RequestKeyframe();
-    } else {
-        // Keep the MFT CBR target in sync with ABR/TCP backoff, including on a
-        // keyframe, otherwise a backed-off link keeps receiving full-rate IDRs.
-        h264Encoder_->SetBitrate(bitrate);
-        if (keyframe) h264Encoder_->RequestKeyframe();
+    if (!prepareH264Encoder(width, height, configuredFps, configuredBitrateMbps, keyframe)) {
+        return ShareFrameResult::EncoderFailed;
     }
 
     QImage frame = image;
@@ -1940,18 +2073,29 @@ MainWindow::ShareFrameResult MainWindow::sendH264Frame(const QImage& image, cons
 
     vibez::video::EncodedFrame encoded;
     if (!h264Encoder_->Encode(nv12.data(), width, encoded)) return ShareFrameResult::EncoderFailed;
-    if (encoded.data.empty()) return ShareFrameResult::Buffered; // wait one tick
+    return publishEncoded(encoded, keyframe);
+}
 
-    const QByteArray payload(reinterpret_cast<const char*>(encoded.data.data()),
-                             static_cast<qsizetype>(encoded.data.size()));
-    // A failed enqueue is a transport problem (reconnect, congested queue), not
-    // an encoder problem: keep H.264 and retry on the next frame instead of
-    // downgrading the whole share to JPEG.
-    if (controller_->sendScreenFrame(payload, encoded.keyframe || keyframe,
-                                     vibez::client::VideoCodec::H264)) {
-        shareFrameBytes_ = payload.size();
+MainWindow::ShareFrameResult MainWindow::sendH264FrameNv12(const vibez::capture::Nv12Frame& frame,
+                                                           const bool keyframe, const int configuredFps,
+                                                           const int configuredBitrateMbps) {
+    if (frame.Empty()) return ShareFrameResult::Buffered;
+    // The GPU converter already produces even dimensions and a tightly packed
+    // stride, so the encoder can read the buffer as-is.
+    if (frame.width < 16 || frame.height < 16 || frame.stride < frame.width) {
+        return ShareFrameResult::EncoderFailed;
     }
-    return ShareFrameResult::Sent;
+    const auto needed = static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 3 / 2;
+    if (frame.bytes.size() < needed) return ShareFrameResult::EncoderFailed;
+    if (!prepareH264Encoder(frame.width, frame.height, configuredFps, configuredBitrateMbps, keyframe)) {
+        return ShareFrameResult::EncoderFailed;
+    }
+
+    vibez::video::EncodedFrame encoded;
+    if (!h264Encoder_->Encode(frame.bytes.data(), frame.stride, encoded)) {
+        return ShareFrameResult::EncoderFailed;
+    }
+    return publishEncoded(encoded, keyframe);
 }
 
 void MainWindow::maybeSendCompanion(const QImage& image, const int maxWidth, const int quality,
@@ -1965,6 +2109,21 @@ void MainWindow::maybeSendCompanion(const QImage& image, const int maxWidth, con
     if (++companionFrameCounter_ < interval) return;
     companionFrameCounter_ = 0;
     sendJpegCompanion(image, maxWidth, quality);
+}
+
+void MainWindow::maybeSendCompanionNv12(const vibez::capture::Nv12Frame& frame, const int quality,
+                                        const int captureFps) {
+    // Same decimation as the QImage path: the NV12->BGRA conversion for the
+    // JPEG companion only runs when a browser or legacy client actually needs a
+    // picture, so the hot H.264 frames stay untouched.
+    const int target = controller_->companionNeeded() ? kCompanionActiveFps : kCompanionIdleFps;
+    const int fps = (std::max)(1, captureFps);
+    const int interval = (std::max)(1, (fps + target - 1) / target);
+    if (++companionFrameCounter_ < interval) return;
+    companionFrameCounter_ = 0;
+    const QImage image = ImageFromNv12(frame);
+    if (image.isNull()) return;
+    sendJpegCompanion(image, frame.width, quality);
 }
 
 void MainWindow::sendJpegCompanion(const QImage& image, const int configuredMaxWidth, const int configuredQuality) {

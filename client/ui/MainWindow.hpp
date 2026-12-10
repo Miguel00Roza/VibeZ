@@ -131,15 +131,26 @@ private:
     // requested and the periodic refresh is not due. Keeps the encoder and the
     // uplink idle while the shared screen is static.
     bool shouldSkipFrame(const QImage& image, bool keyframe);
+    // NV12 equivalent: compares the whole frame (luma and chroma) so a static
+    // screen is not re-encoded even when only the colour planes changed.
+    bool shouldSkipFrameNv12(const vibez::capture::Nv12FramePtr& frame, bool keyframe);
     // `Buffered` means the encoder accepted the frame and still owes an access
     // unit; `EncoderFailed` is the only state that justifies falling back to
     // JPEG. A transport hiccup must never downgrade the whole share.
     enum class ShareFrameResult { Sent, Buffered, EncoderFailed };
+    // Shared encoder setup for both the QImage and the NV12 input paths.
+    bool prepareH264Encoder(int width, int height, int configuredFps, int bitrateMbps, bool keyframe);
+    ShareFrameResult publishEncoded(vibez::video::EncodedFrame& encoded, bool keyframe);
     ShareFrameResult sendH264Frame(const QImage& image, bool keyframe, int fps, int bitrateMbps);
+    // Encodes the GPU-converted NV12 buffer directly, avoiding the CPU colour
+    // conversion and the extra full-frame copy on the H.264 path.
+    ShareFrameResult sendH264FrameNv12(const vibez::capture::Nv12Frame& frame, bool keyframe, int fps,
+                                       int bitrateMbps);
     void sendJpegCompanion(const QImage& image, int maxWidth, int quality);
     // Sends the JPEG companion at a rate that follows the server hint. Shared
     // by the encode worker and the timer fallback so both behave the same.
     void maybeSendCompanion(const QImage& image, int maxWidth, int quality, int captureFps);
+    void maybeSendCompanionNv12(const vibez::capture::Nv12Frame& frame, int quality, int captureFps);
     void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
     // Requests an IDR at most once per second. Loss recovery needs it, but a
     // burst of drops must not turn into a burst of keyframe requests.
@@ -295,6 +306,7 @@ private:
     // re-sent on every tick; a periodic refresh keeps late viewers covered and
     // a keyframe request always bypasses the check.
     QImage lastShareImage_;
+    vibez::capture::Nv12FramePtr lastShareNv12_;
     std::chrono::steady_clock::time_point lastShareSentAt_{};
     bool shareSystemAudio_{true};
     bool forceKeyframe_{};
@@ -318,6 +330,9 @@ private:
         int jpegQuality{};
         int maxWidth{};
         int bitrateMbps{};
+        // Present when the capture produced a GPU NV12 frame; the encoder reads
+        // it directly and `image` stays null.
+        vibez::capture::Nv12FramePtr nv12;
     };
     std::mutex shareEncodeMutex_;
     std::condition_variable shareEncodeReady_;
@@ -325,6 +340,9 @@ private:
     std::thread shareEncodeThread_;
     bool shareEncodeStopping_{};
     bool shareEncoderFailed_{};
+    // Logged once per share when the GPU NV12 conversion fails and the capture
+    // quietly falls back to BGRA/JPEG.
+    bool nv12FallbackLogged_{};
     struct VideoDecodeJob {
         quint32 senderId{};
         QByteArray payload;

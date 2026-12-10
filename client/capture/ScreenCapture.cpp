@@ -1,5 +1,7 @@
 #include "client/capture/ScreenCapture.hpp"
 
+#include "client/capture/GpuNv12.hpp"
+
 #include <QDir>
 #include <QFileInfo>
 
@@ -259,10 +261,18 @@ struct FrameState {
     std::chrono::steady_clock::time_point lastConverted{};
     int fps = 10;
     bool captureCursor = true;
+    // GPU BGRA->NV12 path for H.264. It is disabled for region captures, whose
+    // BGRA crop cannot be applied cleanly to a chroma-subsampled frame.
+    bool nv12Enabled = false;
+    int nv12MaxWidth = 0;
+    GpuNv12Converter nv12Converter;
+    std::atomic_bool nv12Failed{false};
 
     mutable std::mutex mutex;
     QImage latest;
     bool fresh = false;
+    Nv12FramePtr nv12;
+    bool nv12Fresh = false;
     bool failed = false;
     QString failure;
 };
@@ -283,6 +293,8 @@ struct ScreenCapture::Impl {
     std::atomic_bool stop{false};
     std::atomic_bool running{false};
     std::atomic_bool captureCursor{true};
+    std::atomic_bool nv12Enabled{false};
+    std::atomic_int nv12MaxWidth{0};
     std::shared_ptr<FrameState> state;
     std::shared_ptr<FrameNotifier> notifier = std::make_shared<FrameNotifier>();
 };
@@ -320,18 +332,25 @@ void Fail(FrameState& state, const QString& reason) {
     state.fresh = false;
 }
 
-// Copies the capture surface into `out`. Returns false when the texture is
-// unavailable (content protection or a lost device).
-bool ConvertFrame(FrameState& state, const directx11::IDirect3DSurface& surface, QImage& out) {
-    const auto access = surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+ComPtr<ID3D11Texture2D> CaptureTexture(const directx11::IDirect3DSurface& surface) {
     ComPtr<ID3D11Texture2D> texture;
-    if (FAILED(access->GetInterface(IID_PPV_ARGS(texture.ReleaseAndGetAddressOf())))) return false;
+    try {
+        const auto access = surface.as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        if (access) access->GetInterface(IID_PPV_ARGS(texture.ReleaseAndGetAddressOf()));
+    } catch (...) {
+    }
+    return texture;
+}
 
+// Copies the capture texture into `out`. Returns false when the texture is
+// unavailable (content protection or a lost device).
+bool ConvertFrame(FrameState& state, ID3D11Texture2D* texture, QImage& out) {
+    if (texture == nullptr) return false;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     if (!EnsureStaging(state, desc)) return false;
 
-    state.context->CopyResource(state.staging.Get(), texture.Get());
+    state.context->CopyResource(state.staging.Get(), texture);
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(state.context->Map(state.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
@@ -389,6 +408,10 @@ bool ScreenCapture::Start(const Source& source, const int fps, QString& error) {
     auto state = std::make_shared<FrameState>();
     state->fps = std::clamp(fps, 1, 60);
     state->captureCursor = impl_->captureCursor.load();
+    // A region is cropped from the full monitor after capture; NV12 chroma
+    // cannot be cropped at arbitrary odd offsets, so that source stays on BGRA.
+    state->nv12Enabled = impl_->nv12Enabled.load() && source.kind != Source::Kind::Region;
+    state->nv12MaxWidth = impl_->nv12MaxWidth.load();
     if (source.kind == Source::Kind::Region && target.monitor != nullptr) {
         MONITORINFO info{};
         info.cbSize = sizeof(info);
@@ -508,17 +531,46 @@ bool ScreenCapture::Start(const Source& source, const int fps, QString& error) {
                     }
                     state->lastConverted = now;
 
-                    QImage image;
-                    if (!ConvertFrame(*state, frame.Surface(), image)) {
+                    const auto texture = CaptureTexture(frame.Surface());
+                    if (!texture) {
                         Fail(*state, QStringLiteral("o quadro recebido não pôde ser lido (conteúdo protegido?)"));
                         return;
                     }
 
-                    {
+                    // H.264 path: convert on the GPU and hand the encoder NV12
+                    // without reading the 8 MB BGRA frame back to the CPU. On
+                    // any driver failure the next frame falls back to BGRA, so
+                    // the share itself never stops.
+                    if (state->nv12Enabled && !state->nv12Failed.load()) {
+                        if (!state->nv12Converter.Ready() &&
+                            !state->nv12Converter.Initialize(state->device.Get(), state->context.Get())) {
+                            state->nv12Failed.store(true);
+                        } else {
+                            auto nv12 = std::make_shared<Nv12Frame>();
+                            if (state->nv12Converter.Convert(texture.Get(), state->nv12MaxWidth, *nv12)) {
+                                std::lock_guard lock(state->mutex);
+                                state->nv12 = std::move(nv12);
+                                state->nv12Fresh = true;
+                            } else {
+                                state->nv12Failed.store(true);
+                                std::lock_guard lock(state->mutex);
+                                state->nv12.reset();
+                                state->nv12Fresh = false;
+                            }
+                        }
+                    }
+
+                    QImage image;
+                    if (!state->nv12Enabled || state->nv12Failed.load()) {
+                        if (!ConvertFrame(*state, texture.Get(), image)) {
+                            Fail(*state, QStringLiteral("o quadro recebido não pôde ser lido (conteúdo protegido?)"));
+                            return;
+                        }
                         std::lock_guard lock(state->mutex);
                         state->latest = std::move(image);
                         state->fresh = true;
                     }
+
                     // Notify outside the frame mutex: the callback must never
                     // wait for the lock it just released.
                     std::function<void()> notify;
@@ -623,6 +675,45 @@ bool ScreenCapture::PeekLast(QImage& frame) {
     if (state.latest.isNull()) return false;
     frame = state.latest;
     return true;
+}
+
+bool ScreenCapture::TakeLatestNv12(Nv12FramePtr& frame) {
+    if (!impl_ || !impl_->state) return false;
+    auto& state = *impl_->state;
+    std::lock_guard lock(state.mutex);
+    if (!state.nv12Fresh || !state.nv12) return false;
+    frame = state.nv12;
+    state.nv12Fresh = false;
+    return true;
+}
+
+bool ScreenCapture::PeekLastNv12(Nv12FramePtr& frame) {
+    if (!impl_ || !impl_->state) return false;
+    auto& state = *impl_->state;
+    std::lock_guard lock(state.mutex);
+    if (!state.nv12) return false;
+    frame = state.nv12;
+    return true;
+}
+
+void ScreenCapture::SetNv12Enabled(const bool enabled) {
+    if (impl_) impl_->nv12Enabled.store(enabled);
+}
+
+void ScreenCapture::SetNv12MaxWidth(const int maxWidth) {
+    if (impl_) impl_->nv12MaxWidth.store(maxWidth > 0 ? maxWidth : 0);
+}
+
+bool ScreenCapture::Nv12Enabled() const {
+    if (!impl_) return false;
+    // While a capture is running the effective flag is the one fixed at Start(),
+    // so a region source (which cannot use NV12) reports false here.
+    return impl_->state ? impl_->state->nv12Enabled : impl_->nv12Enabled.load();
+}
+
+bool ScreenCapture::Nv12Failed() const {
+    if (!impl_ || !impl_->state) return false;
+    return impl_->state->nv12Failed.load();
 }
 
 QSize ScreenCapture::frameSize() const {
