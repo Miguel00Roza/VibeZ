@@ -67,6 +67,18 @@ std::vector<std::uint8_t> FakeJpeg(const std::size_t size, const std::uint8_t se
     return data;
 }
 
+// Minimal Annex B access units. The hub does not decode them: it only needs
+// the framing, the SPS profile bytes for the avcC box and the IDR NAL type.
+std::vector<std::uint8_t> H264KeyframeData() {
+    return {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E, 0x8C, 0x68,
+            0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0x00};
+}
+
+std::vector<std::uint8_t> H264DeltaData() {
+    return {0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x00, 0x11, 0x22};
+}
+
 std::vector<std::vector<std::uint8_t>> Split(const std::vector<std::uint8_t>& data, const std::size_t chunk) {
     std::vector<std::vector<std::uint8_t>> parts;
     for (std::size_t offset = 0; offset < data.size(); offset += chunk) {
@@ -346,6 +358,86 @@ void TestReassembly() {
     CHECK(hub.Streams().empty());
 }
 
+void TestH264Hub() {
+    ScreenStreamHub hub;
+    hub.SyncSessions({{7, "Eve", 2, "Amigos", true, 1280, 720}});
+
+    // An H.264 keyframe is assembled in the dedicated map: it configures the
+    // browser decoder but never touches the JPEG frame used by /stream.mjpeg.
+    const auto keyframe = H264KeyframeData();
+    PushFrame(hub, 7, 1, true, keyframe, 8, nullptr, vibez::protocol::kMediaFlagCodecH264);
+    CHECK(!hub.LatestFrame(7).has_value());
+    CHECK(hub.Streams().size() == 1);
+    CHECK(hub.Streams().front().h264);
+
+    const auto format = hub.H264FormatFor(7);
+    CHECK_MSG(format.has_value(), "H.264 keyframe did not produce a decoder configuration");
+    if (format) {
+        CHECK(format->codec == "avc1.42E01E");
+        CHECK(format->width == 1280);
+        CHECK(format->height == 720);
+        CHECK(!format->avcC.empty());
+    }
+
+    const auto first = hub.WaitForH264Frame(7, 0, std::chrono::milliseconds(50));
+    CHECK_MSG(first.has_value(), "Buffered H.264 keyframe was not delivered");
+    if (first) {
+        CHECK(first->sessionId == 7);
+        CHECK(first->keyframe);
+        CHECK(first->frameId == 1);
+        // Parameter sets travel in avcC; the sample is one length-prefixed IDR.
+        CHECK(first->sample && first->sample->size() == 9);
+        if (first->sample && first->sample->size() == 9) {
+            CHECK((*first->sample)[0] == 0 && (*first->sample)[1] == 0 &&
+                  (*first->sample)[2] == 0 && (*first->sample)[3] == 5);
+            CHECK((*first->sample)[4] == 0x65);
+        }
+        const auto generation = first->generation;
+        CHECK(!hub.WaitForH264Frame(7, generation, std::chrono::milliseconds(40)).has_value());
+
+        // A delta frame reuses the cached SPS/PPS and keeps the frame counter.
+        PushFrame(hub, 7, 2, false, H264DeltaData(), 8, nullptr, vibez::protocol::kMediaFlagCodecH264);
+        const auto delta = hub.WaitForH264Frame(7, generation, std::chrono::milliseconds(50));
+        CHECK(delta && !delta->keyframe && delta->frameId == 2 && delta->sample);
+        if (!delta) return;
+        CHECK(delta->sequence == first->sequence + 1);
+        CHECK(!delta->discontinuity);
+
+        // Frame ids are shared with the JPEG companion, so a gap alone must not
+        // be treated as loss: the browser would request keyframes forever.
+        PushFrame(hub, 7, 5, false, H264DeltaData(), 8, nullptr, vibez::protocol::kMediaFlagCodecH264);
+        const auto gapped = hub.WaitForH264Frame(7, delta->generation, std::chrono::milliseconds(50));
+        CHECK(gapped && !gapped->keyframe && !gapped->discontinuity);
+        if (!gapped) return;
+
+        // A genuinely incomplete older frame marks the next access unit as a
+        // discontinuity so the page waits for a fresh IDR.
+        vibez::protocol::MediaHeader partial;
+        partial.type = MediaType::Video;
+        partial.sessionId = 7;
+        partial.frameId = 6;
+        partial.fragmentIndex = 0;
+        partial.fragmentCount = 2;
+        partial.flags = vibez::protocol::kMediaFlagCodecH264;
+        const auto deltaBytes = H264DeltaData();
+        hub.PushFragment(partial, std::vector<std::uint8_t>(deltaBytes.begin(), deltaBytes.begin() + 8));
+        PushFrame(hub, 7, 7, false, H264DeltaData(), 8, nullptr, vibez::protocol::kMediaFlagCodecH264);
+        const auto hole = hub.WaitForH264Frame(7, gapped->generation, std::chrono::milliseconds(50));
+        CHECK(hole && hole->discontinuity);
+    }
+
+    // A browser opening the route asks for a fresh keyframe; the request is
+    // consumed once so the relay loop sends a single control message.
+    CHECK(hub.RequestKeyframe(7));
+    CHECK(hub.TakeKeyframeRequest(7));
+    CHECK(!hub.TakeKeyframeRequest(7));
+
+    // Ending the share removes the decoder configuration and the queued frames.
+    hub.SyncSessions({{7, "Eve", 2, "Amigos", false, 0, 0}});
+    CHECK(!hub.H264FormatFor(7).has_value());
+    CHECK(!hub.WaitForH264Frame(7, 0, std::chrono::milliseconds(20)).has_value());
+}
+
 void TestAudioHub() {
     const auto frames = EncodeOpusFrames(12);
     CHECK_MSG(frames.size() == 12, "Opus encoder is not available");
@@ -431,6 +523,8 @@ void TestHttpServer() {
     hub->SyncSessions({{1, "Alice", 2, "Amigos", true, 640, 480}});
     const auto jpeg = FakeJpeg(3000, 5);
     PushFrame(*hub, 1, 1, true, jpeg, 600);
+    // The sender also publishes H.264 for browsers with WebCodecs.
+    PushFrame(*hub, 1, 2, true, H264KeyframeData(), 8, nullptr, vibez::protocol::kMediaFlagCodecH264);
 
     auto audio = std::make_shared<SystemAudioHub>();
     audio->SyncSessions({{1, "Alice", 2, "Amigos", true, 640, 480}});
@@ -484,6 +578,31 @@ void TestHttpServer() {
     CHECK(api.find("{\"id\":1,\"name\":\"Alice\",\"channelId\":2,\"channel\":\"Amigos\",\"width\":640,\"height\":480,\"fps\":") !=
           std::string::npos);
     CHECK(api.find(",width") == std::string::npos);
+
+    // The browser can query and then consume the H.264 route, which starts at a
+    // keyframe and carries one length-prefixed sample per frame.
+    const auto h264Api = HttpGet(port, "/api/h264?session=1");
+    CHECK(StatusCode(h264Api) == 200);
+    CHECK(h264Api.find("\"available\":true") != std::string::npos);
+    CHECK(h264Api.find("\"codec\":\"avc1.42E01E\"") != std::string::npos);
+    CHECK(h264Api.find("\"description\":\"") != std::string::npos);
+
+    const auto h264Prefix = HttpPrefix(port, "/stream.h264?session=1", 4096);
+    CHECK(StatusCode(h264Prefix) == 200);
+    CHECK(h264Prefix.find("application/octet-stream") != std::string::npos);
+    const auto h264Body = BodyOf(h264Prefix);
+    CHECK_MSG(h264Body.size() >= 22, "H.264 stream did not deliver a keyframe sample");
+    if (h264Body.size() >= 22) {
+        CHECK((static_cast<std::uint8_t>(h264Body[0]) & 1) == 1);
+        const auto sampleLength = (static_cast<std::uint32_t>(static_cast<std::uint8_t>(h264Body[1])) << 24) |
+                                  (static_cast<std::uint32_t>(static_cast<std::uint8_t>(h264Body[2])) << 16) |
+                                  (static_cast<std::uint32_t>(static_cast<std::uint8_t>(h264Body[3])) << 8) |
+                                  static_cast<std::uint32_t>(static_cast<std::uint8_t>(h264Body[4]));
+        CHECK(sampleLength == 9);
+    }
+
+    // An unknown session has no decoder configuration at all.
+    CHECK(StatusCode(HttpGet(port, "/api/h264?session=42")) == 503);
 
     for (const std::string target : {std::string("/snapshot.jpg"), std::string("/snapshot.jpg?session=1")}) {
         const auto snapshot = HttpGet(port, target);
@@ -783,6 +902,7 @@ int main() {
     if (!runtime.Ok()) return 1;
 
     TestReassembly();
+    TestH264Hub();
     TestAudioHub();
     TestWaitingAndAutofollow();
     TestHttpServer();

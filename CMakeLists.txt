@@ -381,6 +381,14 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_rate_meter_tests)
     add_test(NAME vibez_rate_meter_tests COMMAND vibez_rate_meter_tests)
 
+    # Annex B -> avcC/length-prefixed conversion used by the browser H.264
+    # stream. Pure bitstream logic, so it runs on every platform.
+    add_executable(vibez_h264_bitstream_tests tests/H264BitstreamTests.cpp common/net/H264Bitstream.hpp)
+    target_include_directories(vibez_h264_bitstream_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_h264_bitstream_tests)
+    add_test(NAME vibez_h264_bitstream_tests COMMAND vibez_h264_bitstream_tests)
+    list(APPEND VIBEZ_CORE_TESTS vibez_h264_bitstream_tests)
+
     # Token bucket that paces screen video without a strict per-fragment delay.
     add_executable(vibez_token_bucket_tests tests/TokenBucketPacerTests.cpp common/net/TokenBucketPacer.hpp)
     target_include_directories(vibez_token_bucket_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

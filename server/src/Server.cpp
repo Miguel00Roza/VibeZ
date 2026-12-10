@@ -251,13 +251,23 @@ struct Server::Impl {
     void UpdateCompanionHints() {
         for (auto& [socket, session] : sessions) {
             if (!session.authenticated || !session.sharing) continue;
-            if (!Supports(session, protocol::kCapabilityCompanionHint)) continue;
-            const int value = NeedsCompanion(session) ? 1 : 0;
-            if (session.companionHint == value) continue;
-            session.companionHint = value;
-            protocol::Writer payload;
-            payload.U8(static_cast<std::uint8_t>(value));
-            Send(session, ControlType::ViewerHint, 0, payload.Data());
+            if (Supports(session, protocol::kCapabilityCompanionHint)) {
+                const int value = NeedsCompanion(session) ? 1 : 0;
+                if (session.companionHint != value) {
+                    session.companionHint = value;
+                    protocol::Writer payload;
+                    payload.U8(static_cast<std::uint8_t>(value));
+                    Send(session, ControlType::ViewerHint, 0, payload.Data());
+                }
+            }
+            // A browser asked for a keyframe (opening the H.264 route or after a
+            // discontinuity). The request is capability-free because it reuses
+            // the existing control type, and the sender already handles it.
+            if (hub->TakeKeyframeRequest(session.id)) {
+                protocol::Writer payload;
+                payload.U32(0); // The web viewer is not a participant.
+                Send(session, ControlType::RequestKeyframe, 0, payload.Data());
+            }
         }
     }
 
@@ -480,7 +490,7 @@ struct Server::Impl {
             }
             if (header->type == protocol::MediaType::Video) {
                 if (!session.sharing) return;
-                if (web && !header->IsH264()) {
+                if (web) {
                     hub->PushFragment(*header, std::span<const std::uint8_t>(message.payload).subspan(protocol::kMediaHeaderSize));
                 }
                 RelayTcpVideo(session, message.payload, header->IsH264(), header->IsJpegCompat());
@@ -625,9 +635,9 @@ struct Server::Impl {
             if (header->type == protocol::MediaType::Video) {
                 if (!source->second.sharing) continue;
                 // Feed the browser viewer before relaying: the frames are
-                // already here and the hub only keeps the latest one. H.264 is
-                // never published because the web page only decodes JPEG.
-                if (web && !header->IsH264()) hub->PushFragment(*header, packet.subspan(protocol::kMediaHeaderSize));
+                // already here and the hub keeps the latest JPEG plus a small
+                // H.264 queue, each exposed through its own route.
+                if (web) hub->PushFragment(*header, packet.subspan(protocol::kMediaHeaderSize));
                 if (videos.size() < kMaxDatagramsPerDrain) {
                     videos.push_back({std::vector<std::uint8_t>(packet.begin(), packet.end()),
                                       source->second.channel, source->second.id,

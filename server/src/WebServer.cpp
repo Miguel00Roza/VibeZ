@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -189,6 +190,66 @@ std::string JsonEscape(const std::string_view text) {
     return result;
 }
 
+std::string Base64Encode(const std::span<const std::uint8_t> data) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    result.reserve((data.size() + 2) / 3 * 4);
+    std::size_t index = 0;
+    while (index + 3 <= data.size()) {
+        const auto value = (static_cast<std::uint32_t>(data[index]) << 16) |
+                           (static_cast<std::uint32_t>(data[index + 1]) << 8) |
+                           static_cast<std::uint32_t>(data[index + 2]);
+        result.push_back(kAlphabet[(value >> 18) & 0x3F]);
+        result.push_back(kAlphabet[(value >> 12) & 0x3F]);
+        result.push_back(kAlphabet[(value >> 6) & 0x3F]);
+        result.push_back(kAlphabet[value & 0x3F]);
+        index += 3;
+    }
+    const auto remaining = data.size() - index;
+    if (remaining == 1) {
+        const auto value = static_cast<std::uint32_t>(data[index]) << 16;
+        result.push_back(kAlphabet[(value >> 18) & 0x3F]);
+        result.push_back(kAlphabet[(value >> 12) & 0x3F]);
+        result += "==";
+    } else if (remaining == 2) {
+        const auto value = (static_cast<std::uint32_t>(data[index]) << 16) |
+                           (static_cast<std::uint32_t>(data[index + 1]) << 8);
+        result.push_back(kAlphabet[(value >> 18) & 0x3F]);
+        result.push_back(kAlphabet[(value >> 12) & 0x3F]);
+        result.push_back(kAlphabet[(value >> 6) & 0x3F]);
+        result.push_back('=');
+    }
+    return result;
+}
+
+// H.264 route: no transfer framing beyond the connection itself. Each access
+// unit is `flags(1) length(4 BE) timestampUs(8 BE) payload`, so a browser can
+// parse the stream without a demuxer. `flags` bit 0 marks a keyframe.
+std::string H264Headers() {
+    std::string header = "HTTP/1.1 200 OK\r\n";
+    header += "Content-Type: application/octet-stream\r\n";
+    header += "Cache-Control: no-store, no-cache, must-revalidate\r\n";
+    header += "Pragma: no-cache\r\n";
+    header += "Connection: close\r\n";
+    header += "X-Content-Type-Options: nosniff\r\n";
+    header += "\r\n";
+    return header;
+}
+
+void AppendBe32(std::array<std::uint8_t, 13>& buffer, const std::size_t offset, const std::uint32_t value) {
+    buffer[offset] = static_cast<std::uint8_t>(value >> 24);
+    buffer[offset + 1] = static_cast<std::uint8_t>((value >> 16) & 0xFF);
+    buffer[offset + 2] = static_cast<std::uint8_t>((value >> 8) & 0xFF);
+    buffer[offset + 3] = static_cast<std::uint8_t>(value & 0xFF);
+}
+
+void AppendBe64(std::array<std::uint8_t, 13>& buffer, const std::size_t offset, const std::uint64_t value) {
+    for (int index = 0; index < 8; ++index) {
+        buffer[offset + index] = static_cast<std::uint8_t>((value >> ((7 - index) * 8)) & 0xFF);
+    }
+}
+
 std::string StreamsJson(const std::vector<StreamInfo>& streams, const std::size_t viewers,
                         const std::size_t listeners, const SystemAudioHub& audio) {
     std::string json = "{\"viewers\":" + std::to_string(viewers) + ",\"listeners\":" + std::to_string(listeners) +
@@ -206,6 +267,8 @@ std::string StreamsJson(const std::vector<StreamInfo>& streams, const std::size_
         json += ",\"width\":" + std::to_string(stream.width);
         json += ",\"height\":" + std::to_string(stream.height);
         json += ",\"fps\":" + std::string(fps);
+        json += ",\"h264\":";
+        json += stream.h264 ? "true" : "false";
         json += ",\"audio\":";
         json += audio.HasRecentAudio(stream.id) ? "true" : "false";
         json += "}";
@@ -311,6 +374,30 @@ struct WebServer::Impl {
             if (!request.head) SendText(socket, json);
             return;
         }
+        if (path == "/api/h264") {
+            const auto format = hub->H264FormatFor(session);
+            if (!format) {
+                // Nobody produced a keyframe yet. Nudge the sender; the page
+                // retries briefly and then falls back to MJPEG.
+                hub->RequestKeyframe(session);
+                const std::string body = "H.264 is not available yet.";
+                SendText(socket, Response(503, "text/plain; charset=utf-8", body.size()));
+                if (!request.head) SendText(socket, body);
+                return;
+            }
+            std::string json = "{\"available\":true,\"sessionId\":" + std::to_string(format->sessionId);
+            json += ",\"codec\":\"" + JsonEscape(format->codec) + "\"";
+            json += ",\"width\":" + std::to_string(format->width);
+            json += ",\"height\":" + std::to_string(format->height);
+            char fps[32]{};
+            std::snprintf(fps, sizeof(fps), "%.1f", format->fps);
+            json += ",\"fps\":" + std::string(fps);
+            json += ",\"description\":\"" +
+                    Base64Encode(std::span<const std::uint8_t>(format->avcC.data(), format->avcC.size())) + "\"}";
+            SendText(socket, Response(200, "application/json; charset=utf-8", json.size()));
+            if (!request.head) SendText(socket, json);
+            return;
+        }
         if (path == "/snapshot.jpg") {
             const auto frame = hub->LatestFrame(session);
             if (!frame || !frame->jpeg || frame->jpeg->empty()) {
@@ -325,6 +412,10 @@ struct WebServer::Impl {
         }
         if (path == "/stream.mjpeg") {
             SendStream(socket, session, request.head);
+            return;
+        }
+        if (path == "/stream.h264") {
+            SendH264Stream(socket, session, request.head);
             return;
         }
         if (path == "/audio.pcm") {
@@ -383,6 +474,87 @@ struct WebServer::Impl {
             if (!SendText(socket, partHeader)) break;
             if (!SendAll(socket, frame->jpeg->data(), frame->jpeg->size())) break;
             if (!SendText(socket, "\r\n--" + std::string(kBoundary) + "\r\n")) break;
+        }
+    }
+
+    // Browser H.264 route. It starts on an IDR request and skips deltas until a
+    // keyframe arrives, then drops a corrupt chain instead of sending frames a
+    // decoder cannot reference after a loss.
+    void SendH264Stream(const net::SocketHandle socket, const std::uint32_t session, const bool head) {
+        int current = viewers.load();
+        while (current < static_cast<int>(maxViewers) &&
+               !viewers.compare_exchange_weak(current, current + 1)) {
+        }
+        if (current >= static_cast<int>(maxViewers)) {
+            const std::string body = "Too many viewers. Try again in a moment.";
+            SendText(socket, Response(503, "text/plain; charset=utf-8", body.size()));
+            if (!head) SendText(socket, body);
+            return;
+        }
+
+        const auto format = hub->H264FormatFor(session);
+        if (!format) {
+            viewers.fetch_sub(1);
+            hub->RequestKeyframe(session);
+            const std::string body = "H.264 is not available yet.";
+            SendText(socket, Response(503, "text/plain; charset=utf-8", body.size()));
+            if (!head) SendText(socket, body);
+            return;
+        }
+        hub->RequestKeyframe(format->sessionId);
+
+        SendText(socket, H264Headers());
+        if (head) {
+            viewers.fetch_sub(1);
+            return;
+        }
+        struct ViewerGuard {
+            std::atomic<int>& viewers;
+            ~ViewerGuard() { viewers.fetch_sub(1); }
+        } guard{viewers};
+
+        std::uint64_t lastGeneration = 0;
+        std::uint64_t lastSequence = 0;
+        bool haveKeyframe = false;
+        while (!stopping.load()) {
+            const auto frame = hub->WaitForH264Frame(format->sessionId, lastGeneration, kFrameWait);
+            if (stopping.load()) break;
+            if (!frame) {
+                if (!haveKeyframe) hub->RequestKeyframe(format->sessionId);
+                if (PeerClosed(socket)) break;
+                continue;
+            }
+            lastGeneration = frame->generation;
+            if (!frame->sample || frame->sample->empty()) continue;
+
+            // A jump in the per-session sequence means this viewer's own
+            // backpressure made the hub skip frames; `discontinuity` means the
+            // relay itself lost or dropped part of the chain. Either way, a
+            // delta frame can no longer be decoded.
+            const bool skipped = lastSequence != 0 && frame->sequence != lastSequence + 1;
+            if ((frame->discontinuity || skipped) && !frame->keyframe) {
+                haveKeyframe = false;
+                hub->RequestKeyframe(format->sessionId);
+                continue;
+            }
+            if (frame->keyframe) {
+                haveKeyframe = true;
+            } else if (!haveKeyframe) {
+                hub->RequestKeyframe(format->sessionId);
+                continue;
+            }
+
+            if (frame->sample->size() > 0xFFFFFFFFu) {
+                haveKeyframe = false;
+                continue;
+            }
+            std::array<std::uint8_t, 13> header{};
+            header[0] = frame->keyframe ? 1 : 0;
+            AppendBe32(header, 1, static_cast<std::uint32_t>(frame->sample->size()));
+            AppendBe64(header, 5, frame->timestampMs * 1000);
+            if (!SendAll(socket, header.data(), header.size())) break;
+            if (!SendAll(socket, frame->sample->data(), frame->sample->size())) break;
+            lastSequence = frame->sequence;
         }
     }
 

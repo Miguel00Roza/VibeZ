@@ -139,7 +139,7 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     background: #000;
     overflow: hidden;
   }
-  #screen {
+  #screen, #h264screen {
     display: none;
     width: 100%;
     height: 100%;
@@ -149,7 +149,7 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     -webkit-user-select: none;
     -webkit-user-drag: none;
   }
-  #screen.visible { display: block; animation: fade .25s ease; }
+  #screen.visible, #h264screen.visible { display: block; animation: fade .25s ease; }
   @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
   #placeholder {
     position: absolute;
@@ -289,6 +289,7 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
 </header>
 <main id="stage">
   <img id="screen" alt="Tela compartilhada">
+  <canvas id="h264screen" aria-label="Tela compartilhada"></canvas>
   <div id="placeholder">
     <div class="wave"></div>
     <h1 id="placeholderTitle">Aguardando alguém compartilhar a tela</h1>
@@ -337,6 +338,7 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
 
   const stage = document.getElementById('stage');
   const screenEl = document.getElementById('screen');
+  const h264Canvas = document.getElementById('h264screen');
   const placeholder = document.getElementById('placeholder');
   const placeholderTitle = document.getElementById('placeholderTitle');
   const placeholderText = document.getElementById('placeholderText');
@@ -367,6 +369,9 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     pollTimer: null,
     objectUrl: null,
     pickerSignature: '',
+    // Set when WebCodecs is missing or the decoder errored; the page then
+    // stays on MJPEG for the rest of the visit.
+    h264Blocked: false,
   };
 
   // Picture-in-picture keeps the live <img> alive. Chromium supports the
@@ -376,6 +381,7 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     mode: null,        // 'document' or 'canvas'
     window: null,
     home: null,
+    element: null,
     canvas: null,
     video: null,
     stream: null,
@@ -420,6 +426,22 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
   } catch (error) {
     // Storage can be disabled; sound still works for this visit.
   }
+
+  // WebCodecs receiver. It plays the H.264 route into a canvas; when anything
+  // is unavailable the page keeps using the MJPEG <img>, so older browsers and
+  // senders without H.264 still work.
+  const hasWebCodecs = typeof window.VideoDecoder === 'function' &&
+    typeof window.EncodedVideoChunk === 'function';
+  const h264 = {
+    supported: hasWebCodecs,
+    decoder: null,
+    controller: null,
+    runId: 0,
+    ctx: null,
+    frames: 0,
+    waitingKeyframe: true,
+    sessionId: 0,
+  };
 
   function updateSoundButton() {
     soundLabel.textContent = audio.running ? 'Som ligado' : 'Ativar som';
@@ -607,15 +629,17 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
 
   function restoreScreenElement() {
     const home = pipState.home;
+    const element = pipState.element || screenEl;
     pipState.home = null;
+    pipState.element = null;
     if (home && home.parent && home.parent.isConnected) {
-      if (home.next && home.next.parentNode === home.parent) home.parent.insertBefore(screenEl, home.next);
-      else home.parent.appendChild(screenEl);
-    } else if (screenEl.parentNode !== stage) {
-      stage.insertBefore(screenEl, placeholder);
+      if (home.next && home.next.parentNode === home.parent) home.parent.insertBefore(element, home.next);
+      else home.parent.appendChild(element);
+    } else if (element.parentNode !== stage) {
+      stage.insertBefore(element, placeholder);
     }
     // showWaiting() removes the class again when nobody is sharing.
-    if (screenEl.naturalWidth > 0) screenEl.classList.add('visible');
+    if (activeScreenWidth() > 0) element.classList.add('visible');
   }
 
   function cleanupCanvasPip() {
@@ -665,14 +689,17 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     const style = pipWindow.document.createElement('style');
     style.textContent =
       'html,body{margin:0;height:100%;background:#000;overflow:hidden}' +
-      'img{display:block;width:100%;height:100%;object-fit:contain}' +
+      'img,canvas{display:block;width:100%;height:100%;object-fit:contain}' +
       'body::after{content:"VibeZ";position:fixed;left:12px;top:10px;color:#4ade80;' +
       'font:700 12px/1 "Segoe UI",system-ui,sans-serif;letter-spacing:.6px;opacity:.75;pointer-events:none}';
     pipWindow.document.head.appendChild(style);
     pipWindow.document.title = 'VibeZ · Tela ao vivo';
 
-    pipState.home = { parent: screenEl.parentNode, next: screenEl.nextSibling };
-    pipWindow.document.body.appendChild(screenEl);
+    const element = activeScreen();
+    element.classList.add('visible');
+    pipState.home = { parent: element.parentNode, next: element.nextSibling };
+    pipState.element = element;
+    pipWindow.document.body.appendChild(element);
     pipState.mode = 'document';
     pipState.window = pipWindow;
     pipWindow.addEventListener('pagehide', () => {
@@ -683,8 +710,9 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
 
   async function startCanvasPip() {
     const canvas = document.createElement('canvas');
-    canvas.width = screenEl.naturalWidth || 1280;
-    canvas.height = screenEl.naturalHeight || 720;
+    const source = activeScreen();
+    canvas.width = activeScreenWidth() || source.width || 1280;
+    canvas.height = activeScreenHeight() || source.height || 720;
     const context = canvas.getContext('2d');
     if (!context) throw new Error('canvas 2d indisponível');
 
@@ -712,12 +740,14 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
 
     const draw = () => {
       if (pipState.mode !== 'canvas' || pipState.video !== video) return;
-      if (screenEl.naturalWidth && screenEl.naturalHeight) {
-        if (canvas.width !== screenEl.naturalWidth || canvas.height !== screenEl.naturalHeight) {
-          canvas.width = screenEl.naturalWidth;
-          canvas.height = screenEl.naturalHeight;
+      const width = activeScreenWidth();
+      const height = activeScreenHeight();
+      if (width && height) {
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
         }
-        try { context.drawImage(screenEl, 0, 0, canvas.width, canvas.height); } catch (error) { /* frame not ready */ }
+        try { context.drawImage(activeScreen(), 0, 0, canvas.width, canvas.height); } catch (error) { /* frame not ready */ }
       }
     };
     draw();
@@ -805,10 +835,14 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
 
   function showWaiting() {
     if (pipState.mode) restoreFromPip();
+    // A new share gets a fresh chance to use WebCodecs even if the previous
+    // one had to fall back to MJPEG.
+    state.h264Blocked = false;
     placeholderTitle.textContent = 'Aguardando alguém compartilhar a tela';
     placeholderText.innerHTML = 'Abra o <strong>VibeZ</strong>, entre em um canal e clique em <strong>Compartilhar tela</strong>.';
     placeholder.hidden = false;
     screenEl.classList.remove('visible');
+    h264Canvas.classList.remove('visible');
     pipButton.disabled = true;
     download.hidden = true;
   }
@@ -818,7 +852,56 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     return state.streams.find((stream) => stream.id === state.selection) || null;
   }
 
-  function stopStream() {
+  // The MJPEG path paints into <img>, the H.264 path into <canvas>. PiP and
+  // fullscreen operate on whichever one is live.
+  function activeScreen() {
+    return state.mode === 'h264' ? h264Canvas : screenEl;
+  }
+
+  function activeScreenWidth() {
+    return state.mode === 'h264' ? (h264.frames > 0 ? h264Canvas.width : 0) : screenEl.naturalWidth;
+  }
+
+  function activeScreenHeight() {
+    return state.mode === 'h264' ? (h264.frames > 0 ? h264Canvas.height : 0) : screenEl.naturalHeight;
+  }
+
+  function base64ToBytes(text) {
+    const binary = window.atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; ++index) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+
+  function appendChunk(previous, chunk) {
+    if (!previous || !previous.length) return chunk;
+    if (!chunk || !chunk.length) return previous;
+    const merged = new Uint8Array(previous.length + chunk.length);
+    merged.set(previous);
+    merged.set(chunk, previous.length);
+    return merged;
+  }
+
+  function drawH264Frame(frame) {
+    const context = h264.ctx;
+    if (!context) return;
+    if (frame.displayWidth && frame.displayHeight &&
+        (h264Canvas.width !== frame.displayWidth || h264Canvas.height !== frame.displayHeight)) {
+      h264Canvas.width = frame.displayWidth;
+      h264Canvas.height = frame.displayHeight;
+    }
+    try {
+      context.drawImage(frame, 0, 0, h264Canvas.width, h264Canvas.height);
+      ++h264.frames;
+      h264Canvas.classList.add('visible');
+      screenEl.classList.remove('visible');
+      placeholder.hidden = true;
+    } catch (error) {
+      // A single failed paint must not kill the decoder.
+    }
+  }
+
+  function stopMjpeg() {
     if (state.pollTimer) {
       clearTimeout(state.pollTimer);
       state.pollTimer = null;
@@ -829,16 +912,41 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
       URL.revokeObjectURL(state.objectUrl);
       state.objectUrl = null;
     }
+    screenEl.classList.remove('visible');
+  }
+
+  function stopH264() {
+    ++h264.runId;
+    if (h264.controller) {
+      h264.controller.abort();
+      h264.controller = null;
+    }
+    const decoder = h264.decoder;
+    h264.decoder = null;
+    if (decoder) {
+      try { if (decoder.state !== 'closed') decoder.close(); } catch (error) { /* already closed */ }
+    }
+    h264.ctx = null;
+    h264.frames = 0;
+    h264.waitingKeyframe = true;
+    h264.sessionId = 0;
+    h264Canvas.classList.remove('visible');
+  }
+
+  function stopStream() {
+    stopMjpeg();
+    stopH264();
     state.requested = -1;
     state.mode = 'mjpeg';
   }
 
-  function startStream(requestId) {
-    stopStream();
+  function startMjpeg(requestId) {
+    stopMjpeg();
     state.requested = requestId;
     state.mode = 'mjpeg';
     placeholder.hidden = false;
     screenEl.classList.remove('visible');
+    h264Canvas.classList.remove('visible');
     screenEl.onerror = () => {
       // Some browsers refuse multipart/x-mixed-replace; fall back to snapshots.
       if (state.requested === requestId && state.mode === 'mjpeg') startPolling(requestId);
@@ -846,8 +954,130 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     screenEl.src = '/stream.mjpeg?session=' + requestId + '&t=' + Date.now();
   }
 
-  function startPolling(requestId) {
+  function startStream(requestId) {
     stopStream();
+    state.requested = requestId;
+    const current = effectiveStream();
+    if (current && current.h264 && h264.supported && !state.h264Blocked) {
+      startH264(requestId);
+      return;
+    }
+    startMjpeg(requestId);
+  }
+
+  function failH264(runId, requestId) {
+    if (h264.runId !== runId || state.requested !== requestId) return;
+    state.h264Blocked = true;
+    stopH264();
+    startMjpeg(requestId);
+  }
+
+  function startH264(requestId) {
+    const current = effectiveStream();
+    const target = current ? current.id : requestId;
+    state.mode = 'h264';
+    const runId = ++h264.runId;
+    const controller = new AbortController();
+    h264.controller = controller;
+    h264.waitingKeyframe = true;
+    h264.frames = 0;
+    h264.sessionId = 0;
+    h264.ctx = null;
+    h264Canvas.classList.remove('visible');
+    screenEl.classList.remove('visible');
+    placeholder.hidden = false;
+
+    (async () => {
+      let config = null;
+      // The route is available only after the sender produced a keyframe. A
+      // static screen still refreshes every 2 s and the server asks for an IDR,
+      // so retry long enough to cover one refresh before falling back to MJPEG.
+      for (let attempt = 0; attempt < 16; ++attempt) {
+        if (h264.runId !== runId || state.requested !== requestId) return;
+        const response = await fetch('/api/h264?session=' + target + '&t=' + Date.now(),
+                                     { cache: 'no-store', signal: controller.signal });
+        if (response.ok) {
+          config = await response.json();
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+      }
+      if (!config || config.available !== true || !config.codec || !config.description) {
+        throw new Error('H.264 indisponível');
+      }
+      if (h264.runId !== runId || state.requested !== requestId) return;
+
+      h264Canvas.width = config.width || 1280;
+      h264Canvas.height = config.height || 720;
+      h264.ctx = h264Canvas.getContext('2d', { alpha: false });
+      if (!h264.ctx) throw new Error('canvas 2d indisponível');
+
+      const decoder = new VideoDecoder({
+        output: (frame) => {
+          try { drawH264Frame(frame); } finally { frame.close(); }
+        },
+        error: () => { failH264(runId, requestId); },
+      });
+      decoder.configure({
+        codec: config.codec,
+        description: base64ToBytes(config.description),
+        codedWidth: config.width || h264Canvas.width,
+        codedHeight: config.height || h264Canvas.height,
+        optimizeForLatency: true,
+      });
+      if (h264.runId !== runId || state.requested !== requestId) {
+        try { decoder.close(); } catch (error) { /* ignore */ }
+        return;
+      }
+      h264.decoder = decoder;
+      h264.sessionId = config.sessionId;
+
+      const response = await fetch('/stream.h264?session=' + config.sessionId + '&t=' + Date.now(),
+                                   { cache: 'no-store', signal: controller.signal });
+      if (!response.ok || !response.body) throw new Error('HTTP ' + response.status);
+      const reader = response.body.getReader();
+      let buffer = new Uint8Array(0);
+      while (h264.runId === runId && state.requested === requestId) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length) buffer = appendChunk(buffer, value);
+        if (buffer.length > 32 * 1024 * 1024) throw new Error('fluxo H.264 inválido');
+        while (buffer.length >= 13) {
+          const view = new DataView(buffer.buffer, buffer.byteOffset, 13);
+          const keyframe = (buffer[0] & 1) !== 0;
+          const length = view.getUint32(1);
+          if (buffer.length < 13 + length) break;
+          const timestamp = view.getUint32(5) * 4294967296 + view.getUint32(9);
+          const payload = buffer.slice(13, 13 + length);
+          buffer = buffer.slice(13 + length);
+          if (h264.waitingKeyframe && !keyframe) continue;
+          if (keyframe) h264.waitingKeyframe = false;
+          decoder.decode(new EncodedVideoChunk({
+            type: keyframe ? 'key' : 'delta',
+            timestamp,
+            data: payload,
+          }));
+        }
+      }
+
+      if (h264.runId === runId && state.requested === requestId && !state.h264Blocked) {
+        // The server closes the route when the share ends or a viewer stalls.
+        // Reconnect shortly while the page still wants this stream.
+        window.setTimeout(() => {
+          if (h264.runId === runId && state.requested === requestId && !state.h264Blocked) {
+            startStream(requestId);
+          }
+        }, 1200);
+      }
+    })().catch((error) => {
+      if (h264.runId !== runId || state.requested !== requestId) return;
+      console.warn('VibeZ: usando MJPEG porque o H.264 não está disponível', error);
+      failH264(runId, requestId);
+    });
+  }
+
+  function startPolling(requestId) {
+    stopMjpeg();
     state.requested = requestId;
     state.mode = 'poll';
     const tick = async () => {
@@ -912,6 +1142,10 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
         return;
       }
       if (state.requested !== state.selection) startStream(state.selection);
+      else if (state.mode === 'h264' && state.selection === 0 && h264.sessionId && current.id !== h264.sessionId) {
+        // Auto-follow switched sharers; the H.264 stream is bound to a session.
+        startStream(0);
+      }
       if (audio.on && audio.selection !== state.selection) startAudio();
       const live = current.fps > 0.3;
       setStatus(live ? 'ao vivo' : 'conectando…', live ? 'live' : 'idle');
@@ -989,11 +1223,11 @@ inline constexpr std::string_view kWebPageHtml = R"HTML(<!doctype html>
     if (audio.on) startAudio();
   });
 
-  // A decoded frame is enough to hide the waiting overlay, both for MJPEG and
-  // for the snapshot fallback.
+  // A decoded frame is enough to hide the waiting overlay, both for MJPEG, the
+  // snapshot fallback and the WebCodecs canvas.
   setInterval(() => {
-    if (screenEl.naturalWidth > 0) {
-      screenEl.classList.add('visible');
+    if (activeScreenWidth() > 0) {
+      activeScreen().classList.add('visible');
       placeholder.hidden = true;
     }
   }, 300);
