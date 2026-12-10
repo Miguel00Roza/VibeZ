@@ -1,6 +1,7 @@
 #include "client/core/ClientSession.hpp"
 
 #include "client/audio/BoundedQueue.hpp"
+#include "common/net/FrameSequencer.hpp"
 #include "common/net/QualityStats.hpp"
 #include "common/net/RateMeter.hpp"
 #include "common/net/TokenBucketPacer.hpp"
@@ -86,7 +87,10 @@ struct ClientSession::Impl {
     std::unordered_map<std::uint64_t, PendingVideoFrame> pendingVideo;
     std::deque<std::uint64_t> pendingOrder;
     std::size_t pendingVideoBytes{};
+    // Drops late/duplicate frames and flags reference-chain gaps per codec.
+    net::FrameSequencer frameSequencer;
     VideoFrameCallback videoCallback;
+    std::atomic<std::uint64_t> receiveDropped{};
     audio::BlockingQueue<VideoJob> videoQueue{2};
     std::thread videoThread;
     std::atomic_bool videoStopping{};
@@ -112,14 +116,29 @@ struct ClientSession::Impl {
         std::lock_guard lock(mediaStatsMutex);
         videoSendMeter.Reset();
         videoReceiveMeter.Reset();
+        receiveDropped.store(0);
     }
 
     static std::uint64_t VideoKey(const std::uint32_t sessionId, const std::uint32_t frameId) {
         return (static_cast<std::uint64_t>(sessionId) << 32) | frameId;
     }
 
-    void DropPending(const std::uint64_t key) {
+    // Codec class used to keep the H.264 stream, the full JPEG fallback and the
+    // JPEG companion in independent delivery order (they share one frame id
+    // counter but are filtered per recipient).
+    static std::uint8_t CodecClass(const PendingVideoFrame& frame) {
+        return static_cast<std::uint8_t>(frame.h264 ? VideoCodec::H264
+                                                    : (frame.jpegCompat ? VideoCodec::JpegCompat
+                                                                        : VideoCodec::Jpeg));
+    }
+
+    // `lost` marks the frame as a real hole in the stream so the next delivered
+    // frame of the same codec asks the decoder to wait for a keyframe. It is
+    // false only while cleaning up frames that were already delivered or are
+    // being delivered right now.
+    void DropPending(const std::uint64_t key, const bool lost = true) {
         if (const auto it = pendingVideo.find(key); it != pendingVideo.end()) {
+            if (lost) frameSequencer.MarkGap(static_cast<std::uint32_t>(key >> 32), CodecClass(it->second));
             pendingVideoBytes -= (std::min)(pendingVideoBytes, it->second.totalBytes);
             pendingVideo.erase(it);
         }
@@ -135,6 +154,7 @@ struct ClientSession::Impl {
         const auto key = VideoKey(packet.sessionId, packet.frameId);
         VideoFrame complete;
         VideoFrameCallback callback;
+        bool deliver = false;
         {
             std::lock_guard lock(videoMutex);
 
@@ -205,13 +225,25 @@ struct ClientSession::Impl {
                 complete.data.insert(complete.data.end(), fragment.begin(), fragment.end());
             }
 
+            // Only a strictly newer frame of this codec may reach the decoder. A
+            // late UDP datagram or a retransmitted small frame can complete after
+            // a newer one; delivering it would break the H.264 reference chain or
+            // make the JPEG viewer jump back.
+            const auto codecClass = static_cast<std::uint8_t>(complete.codec);
+            const bool fresh = frameSequencer.Next(complete.sessionId, codecClass, complete.frameId) ==
+                               net::FrameSequencer::Verdict::Deliver;
+
             // Older frames are useless once a newer one completed, but only
             // within the same sender: different participants share the frame
-            // id space independently.
+            // id space independently. An incomplete one is a real hole, so flag
+            // it for the stream being delivered.
             for (auto orderIt = pendingOrder.begin(); orderIt != pendingOrder.end();) {
                 const auto entry = pendingVideo.find(*orderIt);
                 const bool sameSender = static_cast<std::uint32_t>(*orderIt >> 32) == complete.sessionId;
                 if (entry != pendingVideo.end() && sameSender && entry->second.frameId <= complete.frameId) {
+                    if (fresh && entry->second.receivedCount != entry->second.fragmentCount) {
+                        frameSequencer.MarkGap(complete.sessionId, CodecClass(entry->second));
+                    }
                     orderIt = pendingOrder.erase(orderIt);
                     pendingVideoBytes -= (std::min)(pendingVideoBytes, entry->second.totalBytes);
                     pendingVideo.erase(entry);
@@ -219,7 +251,15 @@ struct ClientSession::Impl {
                     ++orderIt;
                 }
             }
+            if (fresh) {
+                complete.discontinuity = frameSequencer.TakeGap(complete.sessionId, codecClass);
+                deliver = true;
+            }
             callback = videoCallback;
+        }
+        if (!deliver) {
+            receiveDropped.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
         if (callback) callback(complete);
         RecordVideoReceived(complete.data.size());
@@ -335,6 +375,15 @@ ClientSession::~ClientSession() { Stop(); }
 bool ClientSession::Start(const ClientSessionConfig& config, std::string& error) {
     Stop();
     impl_->ResetMediaStats();
+    {
+        // A fresh session must not inherit partial frames or frame-id high-water
+        // marks from a previous connection.
+        std::lock_guard lock(impl_->videoMutex);
+        impl_->pendingVideo.clear();
+        impl_->pendingOrder.clear();
+        impl_->pendingVideoBytes = 0;
+        impl_->frameSequencer.Reset();
+    }
     impl_->config = config;
 
     std::string networkError;
@@ -530,6 +579,7 @@ NetworkSummary ClientSession::NetworkSnapshot() const {
         summary.media.sendFps = send.eventsPerSecond;
         summary.media.sendBytesPerSecond = send.bytesPerSecond;
         summary.media.receiveFps = receive.eventsPerSecond;
+        summary.media.framesDropped = impl_->receiveDropped.load(std::memory_order_relaxed);
     }
     // Sampled outside the stats lock: the video thread takes abrMutex before it
     // records a sent frame, so nesting the two locks here could deadlock.

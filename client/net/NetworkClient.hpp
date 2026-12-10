@@ -49,6 +49,9 @@ struct MediaPipelineStats {
     double receiveFps{};
     std::uint64_t framesSent{};
     std::uint64_t framesReceived{};
+    // Complete frames discarded on arrival because they were older than the
+    // frame already delivered (late UDP datagrams or retransmits).
+    std::uint64_t framesDropped{};
 };
 
 // Read-only view of the transport used by the statistics panel. It is sampled
@@ -64,6 +67,8 @@ struct NetworkSummary {
     std::uint64_t bytesReceived{};
     std::uint64_t nacksSent{};
     std::uint64_t retransmits{};
+    // Keyframes the local viewer asked a sender to produce (receiver recovery).
+    std::uint64_t keyframeRequests{};
     // Client-side TCP tunnel pressure. Always zero while UDP carries media.
     std::size_t outboundQueueBytes{};
     std::size_t outboundQueueMessages{};

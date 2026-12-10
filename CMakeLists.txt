@@ -387,6 +387,13 @@ if(BUILD_TESTING)
     vibez_set_warnings(vibez_token_bucket_tests)
     add_test(NAME vibez_token_bucket_tests COMMAND vibez_token_bucket_tests)
 
+    # Receiver-side frame order: drop late/duplicate frames and flag the gaps
+    # that break a predictive codec's reference chain.
+    add_executable(vibez_frame_sequencer_tests tests/FrameSequencerTests.cpp common/net/FrameSequencer.hpp)
+    target_include_directories(vibez_frame_sequencer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    vibez_set_warnings(vibez_frame_sequencer_tests)
+    add_test(NAME vibez_frame_sequencer_tests COMMAND vibez_frame_sequencer_tests)
+
     # Exact frame comparison used to skip re-encoding a static screen.
     add_executable(vibez_frame_compare_tests tests/FrameCompareTests.cpp common/video/FrameCompare.hpp)
     target_include_directories(vibez_frame_compare_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

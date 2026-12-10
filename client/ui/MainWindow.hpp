@@ -151,7 +151,8 @@ private:
     // by the encode worker and the timer fallback so both behave the same.
     void maybeSendCompanion(const QImage& image, int maxWidth, int quality, int captureFps);
     void maybeSendCompanionNv12(const vibez::capture::Nv12Frame& frame, int quality, int captureFps);
-    void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
+    void onVideoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe,
+                              bool discontinuity);
     // Requests an IDR at most once per second. Loss recovery needs it, but a
     // burst of drops must not turn into a burst of keyframe requests.
     void requestKeyframeThrottled(quint32 senderId);

@@ -192,6 +192,7 @@ struct NetworkClient::Impl {
     std::atomic<std::uint64_t> bytesReceived{};
     std::atomic<std::uint64_t> nacksSent{};
     std::atomic<std::uint64_t> retransmits{};
+    std::atomic<std::uint64_t> keyframeRequests{};
 
     ~Impl() { Stop(); }
 
@@ -1233,7 +1234,9 @@ bool NetworkClient::SendVideo(const std::uint32_t sequence, const std::uint64_t 
 bool NetworkClient::RequestKeyframe(const std::uint32_t targetSessionId) {
     protocol::Writer writer;
     writer.U32(targetSessionId);
-    return SendControl(ControlType::RequestKeyframe, writer.Data());
+    const bool sent = SendControl(ControlType::RequestKeyframe, writer.Data());
+    if (sent) impl_->keyframeRequests.fetch_add(1);
+    return sent;
 }
 
 bool NetworkClient::SendChat(const std::string_view text) {
@@ -1288,6 +1291,7 @@ NetworkSummary NetworkClient::Snapshot() const {
     summary.bytesReceived = impl_->bytesReceived.load();
     summary.nacksSent = impl_->nacksSent.load();
     summary.retransmits = impl_->retransmits.load();
+    summary.keyframeRequests = impl_->keyframeRequests.load();
     {
         std::lock_guard lock(impl_->outboundMutex);
         summary.outboundQueueBytes = impl_->outbound.Bytes();

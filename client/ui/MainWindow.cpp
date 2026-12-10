@@ -2142,7 +2142,7 @@ void MainWindow::sendJpegCompanion(const QImage& image, const int configuredMaxW
 }
 
 void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& payload, const int codec,
-                                      const bool keyframe) {
+                                      const bool keyframe, const bool discontinuity) {
     // Only the stream the user chose is decoded and painted. Other senders are
     // ignored until a participant card or the banner opens their viewer, which
     // keeps the client cheap when several people share at once.
@@ -2154,7 +2154,8 @@ void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& 
         job.payload = payload;
         job.codec = codec;
         job.keyframe = keyframe;
-        if (codec == static_cast<int>(vibez::client::VideoCodec::H264)) {
+        const bool h264Stream = codec == static_cast<int>(vibez::client::VideoCodec::H264);
+        if (h264Stream) {
             for (const auto& user : controller_->users()) {
                 if (user.id == senderId) {
                     job.width = static_cast<int>(user.shareWidth);
@@ -2171,13 +2172,15 @@ void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& 
                 videoDecodeQueue_.pop_front();
                 dropped = true;
             }
-            job.discontinuity = dropped;
+            job.discontinuity = dropped || (h264Stream && discontinuity);
             videoDecodeQueue_.push_back(std::move(job));
         }
         videoDecodeReady_.notify_one();
-        // The dropped frame may be the reference of everything that follows;
-        // ask for a keyframe instead of letting the decoder paint garbage.
-        if (dropped) requestKeyframeThrottled(senderId);
+        // The missing frame may be the reference of everything that follows;
+        // ask for a keyframe instead of letting the decoder paint garbage. A
+        // gap flagged by the reassembler is the same situation for H.264, but a
+        // keyframe that carries the gap needs no recovery.
+        if (dropped || (h264Stream && discontinuity && !keyframe)) requestKeyframeThrottled(senderId);
         return;
     }
 
@@ -2187,6 +2190,14 @@ void MainWindow::onVideoFrameReceived(const quint32 senderId, const QByteArray& 
     if (h264) {
         if (h264DecodeBroken_) return;
         if (!h264Decoder_) h264Decoder_ = std::make_unique<vibez::video::H264Decoder>();
+        // A gap breaks the reference chain; decoding the dependent frame would
+        // only paint garbage, so drop it and let the keyframe request recover.
+        if (discontinuity && !keyframe) {
+            h264Decoder_->Reset();
+            lastH264FrameMs_ = 0;
+            requestKeyframeThrottled(senderId);
+            return;
+        }
         int width = 0;
         int height = 0;
         for (const auto& user : controller_->users()) {
@@ -2845,15 +2856,20 @@ void MainWindow::showNetworkStats() {
                          QString::number(summary.outboundLoss * 100.0, 'f', 1));
         html += QStringLiteral("<b>Enviado:</b> %1 &nbsp;·&nbsp; <b>Recebido:</b> %2<br>")
                     .arg(formatBytes(summary.bytesSent), formatBytes(summary.bytesReceived));
-        html += QStringLiteral("<b>NACKs enviados:</b> %1 &nbsp;·&nbsp; <b>Reenvios:</b> %2<br>")
+        html += QStringLiteral("<b>NACKs enviados:</b> %1 &nbsp;·&nbsp; <b>Reenvios:</b> %2 &nbsp;·&nbsp; "
+                               "<b>Keyframes pedidos:</b> %3<br>")
                     .arg(summary.nacksSent)
-                    .arg(summary.retransmits);
+                    .arg(summary.retransmits)
+                    .arg(summary.keyframeRequests);
 
         const auto& media = summary.media;
         html += QStringLiteral("<b>Vídeo enviado:</b> %1 fps &nbsp;·&nbsp; %2<br>")
                     .arg(QString::number(media.sendFps, 'f', 1), formatRate(media.sendBytesPerSecond * 8.0));
         html += QStringLiteral("<b>Vídeo recebido:</b> %1 fps &nbsp;·&nbsp; <b>Bitrate alvo:</b> %2<br>")
                     .arg(QString::number(media.receiveFps, 'f', 1), formatRate(media.targetBitrateBps));
+        html += QStringLiteral("<span style='color:%1'>Descartados na remontagem: %2</span><br>")
+                    .arg(media.framesDropped > 0 ? vibez::ui::theme::kYellow : vibez::ui::theme::kMutedDim)
+                    .arg(media.framesDropped);
         const QString queueColor = summary.outboundDroppedMessages > 0 ? vibez::ui::theme::kYellow
                                                                        : vibez::ui::theme::kMutedDim;
         html += QStringLiteral("<b>Fila TCP:</b> %1 em %2 mensagens &nbsp;·&nbsp; "

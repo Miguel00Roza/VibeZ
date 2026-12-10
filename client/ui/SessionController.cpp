@@ -54,7 +54,8 @@ bool SessionController::start(const QString& host, const quint16 port, const QSt
                                 QByteArray(reinterpret_cast<const char*>(frame.data.data()),
                                            static_cast<qsizetype>(frame.data.size())),
                                 static_cast<int>(frame.codec),
-                                frame.keyframe);
+                                frame.keyframe,
+                                frame.discontinuity);
     });
 
     session_ = std::move(session);

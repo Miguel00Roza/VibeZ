@@ -100,7 +100,8 @@ signals:
     // The default Windows endpoint changed mid-call and the engine followed it.
     void audioDevicesSwitched();
     void keyframeRequested(quint32 requesterId);
-    void videoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe);
+    void videoFrameReceived(quint32 senderId, const QByteArray& payload, int codec, bool keyframe,
+                            bool discontinuity);
     // True when the server accepted H.264 capability negotiation.
     void videoCodecCapabilityChanged(bool h264);
     void chatMessageReceived(quint32 senderId, const QString& senderName, const QString& text);

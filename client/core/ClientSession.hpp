@@ -35,6 +35,10 @@ struct VideoFrame {
     std::uint32_t sessionId{};
     std::uint32_t frameId{};
     bool keyframe{};
+    // True when a frame was lost or purged before this one. A predictive codec
+    // such as H.264 cannot decode it, so the viewer waits for the next keyframe
+    // instead of painting a broken reference chain.
+    bool discontinuity{};
     VideoCodec codec{VideoCodec::Jpeg};
     std::vector<std::uint8_t> data;
 };
