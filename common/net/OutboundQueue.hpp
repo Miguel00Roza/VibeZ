@@ -40,7 +40,8 @@ public:
         std::size_t maxMessages{8192};
     };
 
-    explicit OutboundQueue(Config config = {}) : config_(config) {}
+    OutboundQueue() = default;
+    explicit OutboundQueue(Config config) : config_(config) {}
 
     // Returns false only when the peer should be disconnected. A video message
     // dropped under pressure still returns true: losing a frame is expected.
@@ -151,7 +152,7 @@ private:
         entries_.insert(position, std::move(entry));
     }
 
-    Config config_;
+    Config config_{};
     std::deque<Entry> entries_;
     std::size_t bytes_{};
     std::size_t droppedMessages_{};

@@ -6,8 +6,8 @@ VibeZ é uma aplicação nativa para comunicação em tempo real. A fundação a
 
 | Produto | Arquivo | Tamanho |
 |---|---|---|
-| Cliente (voz + tela) | [VibeZ-Setup-0.9.0.exe](dist/VibeZ-Setup-0.9.0.exe) | 11,3 MiB |
-| Servidor | [VibeZServer-Setup-0.9.0.exe](dist/VibeZServer-Setup-0.9.0.exe) | 2,8 MiB |
+| Cliente (voz + tela) | [VibeZ-Setup-0.9.1.exe](dist/VibeZ-Setup-0.9.1.exe) | 11,3 MiB |
+| Servidor | [VibeZServer-Setup-0.9.1.exe](dist/VibeZServer-Setup-0.9.1.exe) | 2,8 MiB |
 
 Windows 10/11 x64. A instalação é por usuário e não pede administrador. Os instaladores não são assinados digitalmente: se o SmartScreen aparecer, use **Mais informações → Executar assim mesmo**.
 
@@ -18,9 +18,13 @@ A release oficial fica em [github.com/Miguel00Roza/VibeZ/releases](https://githu
 SHA256:
 
 ```text
-VibeZ-Setup-0.9.0.exe        SHA-256 a93e2b72ea0f0b03198fe265652d22da70cfc4d08a4989c96a35a2d886c1e6d5
-VibeZServer-Setup-0.9.0.exe  SHA-256 3988861b5e78a13d50cdc55277739c26f945a44e65172c49ec8f14d25adefc62
+VibeZ-Setup-0.9.1.exe        SHA-256 220ba6d0a5e9931441679611b7f863102540a2af9c4351731fcb102bfdd56f5d
+VibeZServer-Setup-0.9.1.exe  SHA-256 f8bc8aaf4bbf41a51ee7866a44f692f81ec3a4c54c54f05d5a2fd989ec8d6235
 ```
+
+## Novidades da 0.9.1
+
+- Corrige a compilação do servidor em Linux/Alpine com GCC 14, separando o construtor padrão de `OutboundQueue` da sobrecarga que recebe configuração.
 
 ## Novidades da 0.9.0
 
