@@ -197,6 +197,8 @@ if(VIBEZ_BUILD_CLIENT)
     add_library(vibez_ui
         client/capture/ScreenCapture.cpp
         client/capture/ScreenCapture.hpp
+        client/capture/GpuNv12.cpp
+        client/capture/GpuNv12.hpp
         client/ui/SessionController.cpp
         client/ui/SessionController.hpp
         client/ui/MainWindow.cpp
@@ -440,6 +442,16 @@ if(BUILD_TESTING)
         target_compile_options(vibez_video_codec_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
         add_test(NAME vibez_video_codec_tests COMMAND vibez_video_codec_tests)
         set_tests_properties(vibez_video_codec_tests PROPERTIES TIMEOUT 120)
+
+        # GPU BGRA->NV12 conversion through the D3D11 video processor. Skips
+        # (but passes) when the driver has no usable video processor, because
+        # the capture path then falls back to the CPU converter.
+        add_executable(vibez_gpu_nv12_tests tests/GpuNv12Tests.cpp client/capture/GpuNv12.cpp)
+        target_include_directories(vibez_gpu_nv12_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(vibez_gpu_nv12_tests PRIVATE d3d11)
+        target_compile_options(vibez_gpu_nv12_tests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+        add_test(NAME vibez_gpu_nv12_tests COMMAND vibez_gpu_nv12_tests)
+        set_tests_properties(vibez_gpu_nv12_tests PROPERTIES TIMEOUT 60)
 
         add_executable(vibez_audio_device_tests tests/AudioDeviceTests.cpp)
         target_link_libraries(vibez_audio_device_tests PRIVATE vibez_audio)

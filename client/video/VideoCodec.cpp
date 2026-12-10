@@ -170,8 +170,8 @@ void BgraToNv12Row(const std::uint8_t* src, std::uint8_t* yRow, std::uint8_t* uR
     }
 }
 
-void Nv12ToBgra(const std::uint8_t* yPlane, const std::uint8_t* uvPlane, const int yPitch, const int uvPitch,
-                const int width, const int height, std::vector<std::uint8_t>& out) {
+void Nv12PlanesToBgra(const std::uint8_t* yPlane, const std::uint8_t* uvPlane, const int yPitch, const int uvPitch,
+                      const int width, const int height, std::vector<std::uint8_t>& out) {
     out.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
     for (int y = 0; y < height; ++y) {
         const std::uint8_t* yRow = yPlane + static_cast<std::ptrdiff_t>(y) * yPitch;
@@ -181,9 +181,11 @@ void Nv12ToBgra(const std::uint8_t* yPlane, const std::uint8_t* uvPlane, const i
             const int c = static_cast<int>(yRow[x]) - 16;
             const int d = static_cast<int>(uvRow[(x / 2) * 2 + 0]) - 128;
             const int e = static_cast<int>(uvRow[(x / 2) * 2 + 1]) - 128;
-            const int r = (298 * c + 409 * e + 128) >> 8;
-            const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-            const int b = (298 * c + 516 * d + 128) >> 8;
+            // BT.709 limited range, the inverse of BgraToNv12Row. Using the
+            // BT.601 coefficients here shifted every decoded colour.
+            const int r = (298 * c + 459 * e + 128) >> 8;
+            const int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+            const int b = (298 * c + 541 * d + 128) >> 8;
             dst[x * 4 + 0] = static_cast<std::uint8_t>(std::clamp(b, 0, 255));
             dst[x * 4 + 1] = static_cast<std::uint8_t>(std::clamp(g, 0, 255));
             dst[x * 4 + 2] = static_cast<std::uint8_t>(std::clamp(r, 0, 255));
@@ -226,7 +228,7 @@ bool DecodeNv12(IMFSample* sample, const int width, const int height, std::vecto
         yPitch = static_cast<int>(pitch);
         uvPlane = scan0 + static_cast<std::ptrdiff_t>(pitch) * height;
         uvPitch = yPitch;
-        Nv12ToBgra(yPlane, uvPlane, yPitch, uvPitch, width, height, out);
+        Nv12PlanesToBgra(yPlane, uvPlane, yPitch, uvPitch, width, height, out);
         buffer2d->Unlock2D();
         return true;
     }
@@ -238,7 +240,7 @@ bool DecodeNv12(IMFSample* sample, const int width, const int height, std::vecto
     if (length >= expected) {
         yPlane = data;
         uvPlane = data + static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-        Nv12ToBgra(yPlane, uvPlane, width, width, width, height, out);
+        Nv12PlanesToBgra(yPlane, uvPlane, width, width, width, height, out);
     }
     base->Unlock();
     return length >= expected;
@@ -264,6 +266,16 @@ void BgraToNv12(const std::uint8_t* bgra, const int width, const int height, con
         std::uint8_t* vRow = uRow + 1;
         BgraToNv12Row(src, yRow, uRow, vRow, width);
     }
+}
+
+void Nv12ToBgra(const std::uint8_t* nv12, const int width, const int height, const int stride,
+                std::vector<std::uint8_t>& out) {
+    if (nv12 == nullptr || width <= 0 || height <= 0) {
+        out.clear();
+        return;
+    }
+    const int pitch = stride > 0 ? stride : width;
+    Nv12PlanesToBgra(nv12, nv12 + static_cast<std::ptrdiff_t>(pitch) * height, pitch, pitch, width, height, out);
 }
 
 // ---------------------------------------------------------------------------

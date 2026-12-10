@@ -98,4 +98,9 @@ private:
 // format. Kept here so capture code does not depend on Media Foundation.
 void BgraToNv12(const std::uint8_t* bgra, int width, int height, int stride, std::vector<std::uint8_t>& out);
 
+// Converts tightly packed NV12 (BT.709 limited range) back to BGRA/RGB32. Used
+// by the capture path to produce the low-rate JPEG companion from the GPU
+// converted frame without another GPU readback.
+void Nv12ToBgra(const std::uint8_t* nv12, int width, int height, int stride, std::vector<std::uint8_t>& out);
+
 } // namespace vibez::video
