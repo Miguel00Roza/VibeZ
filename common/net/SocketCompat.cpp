@@ -1,6 +1,7 @@
 #include "common/net/SocketCompat.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netdb.h>
 #endif
 
 namespace vibez::net {
@@ -306,6 +308,76 @@ std::vector<std::string> LocalIpv4Addresses() {
     std::sort(addresses.begin(), addresses.end());
     addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
     return addresses;
+}
+
+std::string DetectPublicIpv4(const int timeoutMs) noexcept {
+    // Best-effort only: used for a friendly startup log. No TLS dependency.
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* result = nullptr;
+    if (::getaddrinfo("api.ipify.org", "80", &hints, &result) != 0 || result == nullptr) {
+        return {};
+    }
+
+    std::string ip;
+    for (auto* entry = result; entry != nullptr && ip.empty(); entry = entry->ai_next) {
+        const auto socket = ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
+        if (socket == kInvalidSocket) continue;
+
+        SetRecvTimeout(socket, timeoutMs);
+        SetSendTimeout(socket, timeoutMs);
+
+        bool connected = ::connect(socket, entry->ai_addr, static_cast<SocketLength>(entry->ai_addrlen)) == 0;
+#ifdef _WIN32
+        if (!connected && LastSocketError() == WSAEWOULDBLOCK) connected = false;
+#endif
+        if (!connected) {
+            CloseSocket(socket);
+            continue;
+        }
+
+        static constexpr char request[] =
+            "GET / HTTP/1.0\r\nHost: api.ipify.org\r\nUser-Agent: VibeZServer\r\nAccept: text/plain\r\n\r\n";
+        const auto sent = SendBytes(socket, request, sizeof(request) - 1, SendFlags());
+        if (sent <= 0) {
+            CloseSocket(socket);
+            continue;
+        }
+
+        std::string response;
+        char buffer[512];
+        for (int reads = 0; reads < 8; ++reads) {
+            const int received = RecvBytes(socket, buffer, sizeof(buffer), 0);
+            if (received <= 0) break;
+            response.append(buffer, static_cast<std::size_t>(received));
+            if (response.size() > 4096) break;
+        }
+        CloseSocket(socket);
+
+        const auto headerEnd = response.find("\r\n\r\n");
+        if (headerEnd == std::string::npos) continue;
+        std::string body = response.substr(headerEnd + 4);
+        // Trim whitespace/newlines.
+        while (!body.empty() && (body.back() == '\r' || body.back() == '\n' || body.back() == ' ' || body.back() == '\t')) {
+            body.pop_back();
+        }
+        std::size_t begin = 0;
+        while (begin < body.size() && (body[begin] == '\r' || body[begin] == '\n' || body[begin] == ' ' || body[begin] == '\t')) {
+            ++begin;
+        }
+        body = body.substr(begin);
+        // Validate a plain IPv4 string to avoid logging garbage.
+        in_addr parsed{};
+        if (!body.empty() && ParseIPv4(body, parsed)) {
+            ip = body;
+        }
+    }
+
+    ::freeaddrinfo(result);
+    return ip;
 }
 
 } // namespace vibez::net

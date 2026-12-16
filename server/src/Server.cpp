@@ -775,14 +775,20 @@ bool Server::Run() {
     // Non-blocking UDP: a full send buffer drops a datagram instead of stalling
     // the relay loop, which also feeds the web viewer.
     net::SetNonBlocking(impl_->udpSocket);
-    std::cout << "VibeZ server listening on TCP/UDP " << port_ << "\n";
+    std::cout << "VibeZ server ouvindo em 0.0.0.0:" << port_ << " (TCP/UDP)\n";
     const auto addresses = net::LocalIpv4Addresses();
     if (addresses.empty()) {
-        std::cout << "No LAN IPv4 address found. Local-only address: 127.0.0.1:" << port_ << "\n";
+        std::cout << "Nenhum IPv4 de LAN encontrado. Endereco local: 127.0.0.1:" << port_ << "\n";
     } else {
-        std::cout << "Friends on the same network should connect to:\n";
+        std::cout << "Amigos na mesma rede podem conectar em:\n";
         for (const auto& ip : addresses) std::cout << "  " << ip << ':' << port_ << "\n";
-        std::cout << "For friends outside your network, use your public IP and forward TCP/UDP port " << port_ << ".\n";
+    }
+    std::cout << "Para amigos fora da rede, encaminhe TCP/UDP " << port_ << " no roteador/firewall.\n";
+    const auto publicIp = net::DetectPublicIpv4();
+    if (!publicIp.empty()) {
+        std::cout << "IP publico (detectado): " << publicIp << ":" << port_ << " (TCP/UDP)\n";
+    } else {
+        std::cout << "IP publico: nao detectado automaticamente (verifique a saida para a internet/NAT).\n";
     }
     std::cout << std::flush;
     if (webEnabled_) {
@@ -795,15 +801,19 @@ bool Server::Run() {
         if (impl_->web->Start(config, webError)) {
             const auto webPort = impl_->web->Port();
             webPort_.store(webPort);
-            std::cout << "\nWeb viewer for the shared screen:\n";
+            std::cout << "\nVisualizador web da tela compartilhada:\n";
+            std::cout << "  Bind: " << webConfig_.bindAddress << ":" << webPort << " (TCP)\n";
             if (addresses.empty()) {
                 std::cout << "  http://127.0.0.1:" << webPort << "\n";
             } else {
                 for (const auto& ip : addresses) std::cout << "  http://" << ip << ':' << webPort << "\n";
             }
-            std::cout << "Open it on a PC or phone; allow TCP " << webPort << " through the firewall.\n";
+            if (!publicIp.empty()) {
+                std::cout << "  Publico: http://" << publicIp << ':' << webPort << " (encaminhe TCP " << webPort << ")\n";
+            }
+            std::cout << "Abra no PC ou celular; libere a porta TCP " << webPort << " no firewall.\n";
         } else {
-            std::cerr << "Web viewer disabled: " << webError << "\n";
+            std::cerr << "Visualizador web desativado: " << webError << "\n";
             impl_->web.reset();
         }
         std::cout << std::flush;

@@ -15,6 +15,7 @@
 #include "client/update/UpdateInstaller.hpp"
 #include "client/update/UpdateService.hpp"
 #include "common/video/FrameCompare.hpp"
+#include "common/net/H264Bitstream.hpp"
 #include "VibeZVersion.hpp"
 
 #ifndef NOMINMAX
@@ -2042,10 +2043,21 @@ MainWindow::ShareFrameResult MainWindow::publishEncoded(vibez::video::EncodedFra
     if (encoded.data.empty()) return ShareFrameResult::Buffered; // wait one tick
     const QByteArray payload(reinterpret_cast<const char*>(encoded.data.data()),
                              static_cast<qsizetype>(encoded.data.size()));
+    // Media Foundation encoders do not all set MFSampleExtension_CleanPoint
+    // consistently. The receiver gates H.264 decode on the transport keyframe
+    // bit, so a real IDR mislabeled as a delta leaves a newly opened client
+    // waiting forever. Inspect the access unit itself and repair the flag.
+    bool containsIdr = false;
+    for (const auto& nal : vibez::net::SplitAnnexB(encoded.data)) {
+        if (nal.type == 5) {
+            containsIdr = true;
+            break;
+        }
+    }
     // A failed enqueue is a transport problem (reconnect, congested queue), not
     // an encoder problem: keep H.264 and retry on the next frame instead of
     // downgrading the whole share to JPEG.
-    if (controller_->sendScreenFrame(payload, encoded.keyframe || keyframe,
+    if (controller_->sendScreenFrame(payload, encoded.keyframe || keyframe || containsIdr,
                                      vibez::client::VideoCodec::H264)) {
         shareFrameBytes_ = payload.size();
     }

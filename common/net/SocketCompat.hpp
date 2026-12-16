@@ -108,4 +108,8 @@ void SetAddressPort(sockaddr_storage& address, std::uint16_t port) noexcept;
 // Non-loopback, non-any IPv4 addresses of the machine, sorted and unique.
 [[nodiscard]] std::vector<std::string> LocalIpv4Addresses();
 
+// Best-effort public IPv4 detection (used only for startup logs). Returns an
+// empty string when the address cannot be determined within timeoutMs.
+[[nodiscard]] std::string DetectPublicIpv4(int timeoutMs = 1500) noexcept;
+
 } // namespace vibez::net
